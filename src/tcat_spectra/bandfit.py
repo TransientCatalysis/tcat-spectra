@@ -124,7 +124,7 @@ class FrameFit:
 # ------------------------------------------------------------ SLSQP reference
 
 def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
-                    fwhm_floor=1.0, maxiter=500) -> FrameFit:
+                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, maxiter=500) -> FrameFit:
     """Gunnar Sly's ``fit_spectra``, kept verbatim as the regression reference.
 
     numpy/scipy only. The spectrum is divided by its maximum, heights and areas
@@ -147,8 +147,12 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
                         np.zeros(3 * p, bool), 0)
     ys = y / norm
     x0 = initial_theta(wavenumber, ys, anchors)
-    lo = np.concatenate([anchors - centre_drift * dist, np.zeros(p), np.full(p, fwhm_floor)])
-    hi = np.concatenate([anchors + centre_drift * dist, np.full(p, ys.max()), fwhm_ceiling * dist])
+    c_lo, c_hi = (anchors - centre_drift * dist, anchors + centre_drift * dist) if centre_bounds is None \
+        else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
+    w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * dist) if fwhm_bounds is None \
+        else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    lo = np.concatenate([c_lo, np.zeros(p), w_lo])
+    hi = np.concatenate([c_hi, np.full(p, ys.max()), w_hi])
     bounds = list(zip(lo, hi))
     constraints = [{"type": "ineq", "fun": (lambda x, i=i: x[i + 1] - x[i])} for i in range(p - 1)]
 
@@ -227,8 +231,8 @@ def _objective_parts(wavenumber, anchors_np, eta, basis=None):
 
 
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
-                   fwhm_floor=1.0, basis=None, warm_start="none", ftol=1e-10, xtol=1e-10,
-                   gtol=1e-10, max_nfev=400) -> list[FrameFit]:
+                   fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None,
+                   warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10, max_nfev=400) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
@@ -241,6 +245,10 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     space, and its derivatives with respect to the assumptions come from the
     implicit function theorem on the FREE set (``sensitivity``), which does
     not care how the point was found.
+
+    ``centre_bounds`` / ``fwhm_bounds`` ``(p, 2)`` override the multiplier rule
+    with explicit boxes -- what a band model-spec carries. Heights are always
+    bounded by the FRAME's maximum, which a spec cannot know.
 
     ``warm_start``: ``none`` starts every frame from the anchors (frames are
     independent, order does not matter); ``previous`` starts frame i from frame
@@ -271,14 +279,18 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
 
     residual, jacobian = _objective_parts(wavenumber, anchors_np, eta, basis)
     ac = float(area_constant(eta))
+    c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
+        else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
+    w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
+        else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    if np.any(c_hi[:-1] >= c_lo[1:]):
+        raise ValueError("adjacent centre boxes overlap; the ordering the solver relies on is not guaranteed")
     out = []
     for i in range(Y.shape[0]):
         y = Y[i]
         y_max = float(max(y.max(), 1e-12))
-        lo = np.concatenate([anchors_np - centre_drift * d, np.zeros(p), np.full(p, fwhm_floor),
-                             np.full(n_b, -np.inf)])
-        hi = np.concatenate([anchors_np + centre_drift * d, np.full(p, y_max), fwhm_ceiling * d,
-                             np.full(n_b, np.inf)])
+        lo = np.concatenate([c_lo, np.zeros(p), w_lo, np.full(n_b, -np.inf)])
+        hi = np.concatenate([c_hi, np.full(p, y_max), w_hi, np.full(n_b, np.inf)])
         if warm_start == "previous" and out:
             theta0 = np.concatenate([out[-1].theta, out[-1].baseline_coefficients if n_b else np.zeros(0)])
         else:

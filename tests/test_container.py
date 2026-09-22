@@ -70,3 +70,15 @@ def test_channel_documents_are_keyed_by_array_name_and_carry_units_and_uncertain
     for ch in docs.values():
         assert {"units", "quantity", "uncertainty"} <= set(ch)
     assert docs["values"]["quantity"] == "single_beam_intensity"
+
+
+def test_named_arrays_round_trip_and_are_deterministic(tmp_path):
+    from tcat_spectra.container import read_arrays, write_arrays
+
+    arrays = {"a": np.arange(12.0).reshape(3, 4), "flags": np.array([True, False]), "s": np.array(3.5)}
+    p1 = write_arrays(tmp_path / "x.zarr.zip", arrays, {"note": "t"})
+    p2 = write_arrays(tmp_path / "y.zarr.zip", arrays, {"note": "t"})
+    assert p1.read_bytes() == p2.read_bytes()
+    back, attrs = read_arrays(p1)
+    assert np.array_equal(back["a"], arrays["a"]) and attrs == {"note": "t"}
+    assert np.array_equal(back["flags"], [1, 0])

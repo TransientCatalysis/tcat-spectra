@@ -117,3 +117,55 @@ def verdict(ad: dict, fd: dict, *, tol=0.05):
         audit[name] = {"ad": a.tolist(), "fd": f.tolist(), "rel_gap": gap}
         ok = ok and gap <= tol
     return ("verified" if ok else "fd"), audit
+
+
+def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, extra=None):
+    """``d areas / d eta`` and ``d areas / d y`` for every frame at once, by the IFT.
+
+    ``Y`` ``(F, n)`` are the frames as FITTED (after the baseline, if any);
+    ``thetas`` ``(F, 3p)`` their optima; ``free_masks`` ``(F, 3p)`` True where a
+    column may move (``~FrameFit.refused_columns()``). Same shapes for every
+    frame, so the Hessian solve is masked rather than sliced -- refused rows and
+    columns are replaced by the identity and their right-hand sides zeroed,
+    which is the free-block solve without a ragged batch -- and the whole thing
+    is one ``jax.jit`` of a ``jax.vmap``.
+
+    Returns ``d_eta`` ``(F, p)``, ``d_y`` ``(F, p, n)`` and the masked Hessian's
+    condition number per frame. Sensitivity to anything upstream of ``y`` (the
+    reference spectrum, a baseline's hyperparameters) follows by the chain rule
+    from ``d_y``, which is why it is the one Jacobian worth carrying.
+    """
+    from ._jax import jax, jnp
+    from .lineshape import band_areas, profiles
+
+    wn = jnp.asarray(wavenumber, dtype=jnp.float64)
+    Y = jnp.asarray(Y, dtype=jnp.float64)
+    thetas = jnp.asarray(thetas, dtype=jnp.float64)
+    free = jnp.asarray(free_masks, dtype=bool)
+    p = thetas.shape[1] // 3
+
+    def objective(theta, y, e):
+        return 0.5 * jnp.sum((profiles(wn, theta, e).sum(1) - y) ** 2)
+
+    def areas(theta, e):
+        return band_areas(theta[p:2 * p], theta[2 * p:], e)
+
+    def one(theta, y, m):
+        e = jnp.asarray(eta, dtype=jnp.float64)
+        H = jax.hessian(objective, argnums=0)(theta, y, e)
+        M = jnp.outer(m, m)
+        Hm = jnp.where(M, H, 0.0) + jnp.diag(jnp.where(m, 0.0, 1.0))
+        g = lambda th, yy, ee: jax.grad(objective, argnums=0)(th, yy, ee)
+        dg_dy = jax.jacfwd(g, argnums=1)(theta, y, e)             # (3p, n)
+        dg_de = jax.jacfwd(g, argnums=2)(theta, y, e)             # (3p,)
+        dth_dy = -jnp.linalg.solve(Hm, jnp.where(m[:, None], dg_dy, 0.0))
+        dth_de = -jnp.linalg.solve(Hm, jnp.where(m, dg_de, 0.0))
+        dA_dth = jax.jacfwd(areas, argnums=0)(theta, e)           # (p, 3p)
+        dA_de_explicit = jax.jacfwd(areas, argnums=1)(theta, e)   # (p,)
+        d_y = dA_dth @ dth_dy                                     # (p, n)
+        d_eta = dA_dth @ dth_de + dA_de_explicit                  # (p,)
+        cond = jnp.linalg.cond(Hm)
+        return d_eta, d_y, cond
+
+    d_eta, d_y, cond = jax.jit(jax.vmap(one))(thetas, Y, free)
+    return np.asarray(d_eta), np.asarray(d_y), np.asarray(cond)

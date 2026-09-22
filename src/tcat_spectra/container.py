@@ -183,3 +183,43 @@ def channel_documents(arrays: SpectralArrays, *, uncertainty: dict | None = None
 def to_json_attrs(d: dict) -> dict:
     """Round-trip guard: zarr attrs must be JSON; numpy scalars are not."""
     return json.loads(json.dumps(d, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
+
+
+# ------------------------------------------------- generic named arrays
+
+def write_arrays(path: str | Path, arrays: dict, attrs: dict | None = None) -> Path:
+    """Named numeric arrays -> one deterministic Zarr ZipStore. For a tool's
+    report-sized products (a sensitivity block, a saliency spectrum) that are
+    too large for JSON and belong beside the artifact's document."""
+    import zarr
+    from zarr.codecs import BytesCodec, ZstdCodec
+
+    path = Path(path)
+    codecs = [BytesCodec(endian="little"), ZstdCodec(level=5, checksum=False)]
+    with tempfile.TemporaryDirectory() as tmp:
+        store_dir = Path(tmp) / "group"
+        root = zarr.open_group(store=str(store_dir), mode="w", zarr_format=3)
+        for name, value in arrays.items():
+            value = np.asarray(value)
+            if value.dtype == bool:
+                value = value.astype(np.int8)
+            chunks = tuple(min(s, 256) if i == 0 else s for i, s in enumerate(value.shape)) or (1,)
+            a = root.create_array(name, shape=value.shape or (1,), dtype=str(value.dtype), chunks=chunks,
+                                  compressors=codecs[1:], serializer=codecs[0])
+            a[...] = value if value.shape else value.reshape(1)
+        root.attrs.update(to_json_attrs(attrs or {}))
+        del root
+        _deterministic_zip(store_dir, path)
+    return path
+
+
+def read_arrays(path: str | Path) -> tuple[dict, dict]:
+    import zarr
+    from zarr.storage import ZipStore
+
+    store = ZipStore(str(path), mode="r")
+    try:
+        root = zarr.open_group(store=store, mode="r")
+        return {k: root[k][...] for k in root.array_keys()}, dict(root.attrs)
+    finally:
+        store.close()
