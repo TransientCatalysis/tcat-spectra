@@ -1,0 +1,48 @@
+name: conform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conform:
+    runs-on: ubuntu-latest
+    env:
+      TCAT_STANDARD_EXAMPLES: ${{ github.workspace }}/../tcat-data-standard/examples
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Clone the data standard beside this repository
+        run: |
+          git clone --depth 1 https://github.com/TransientCatalysis/tcat-data-standard.git \
+            "${GITHUB_WORKSPACE}/../tcat-data-standard"
+      - name: Install the standards, the tcat siblings, and this package
+        # Private repositories; the org-level TCAT_HUB_TOKEN secret grants read access.
+        env:
+          HUB_TOKEN: ${{ secrets.TCAT_HUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/TransientCatalysis/tcat-data-standard.git@main"
+          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git@main"
+      - name: Install this package and its numerics
+        # DELIBERATELY a separate step, with NO token in scope: `pip install`
+        # runs a build backend as arbitrary code, so nothing here shares a step
+        # with TCAT_HUB_TOKEN. Everything installed in this step is from PyPI.
+        run: |
+          set -euo pipefail
+          python -m pip install -e ".[fit,dev]"
+      - name: Unit tests
+        run: pytest -q -m "not slow and not needs_data"
+
+      - name: The fingerprint index is current
+        # The index from a source digest in provenance back to a commit. Re-run
+        # `tcat-spoke fingerprint` in any commit that touches src/.
+        run: tcat-spoke fingerprint --check .

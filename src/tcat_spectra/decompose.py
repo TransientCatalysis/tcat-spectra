@@ -1,0 +1,149 @@
+"""Where, in wavenumber, does time-correlated variance live? numpy only.
+
+The band-discovery stage of Gunnar Sly's walkthrough, one function per idea:
+
+1. ``centred_svd``       -- PCA as the SVD of the mean-centred (frames x wn)
+                            matrix. A centred SVD with ``svd_solver='full'`` is
+                            exactly what scikit-learn's PCA computes, so no
+                            dependency on it; verified to reproduce the
+                            walkthrough's five components and their variance
+                            ratios on the PSU export.
+2. ``lag_autocorrelation`` -- the chemistry-vs-noise discriminator: a chemical
+                            score trace is smooth (r ~ 1 at small lags), white
+                            detector noise is not (r ~ 0 at any lag >= 1).
+3. ``saliency``          -- S(nu) = sum_k evr_k |r_k|^2 |V_k(nu)| over the
+                            components passing the |r| threshold. Unitless; only
+                            its RELATIVE size across wavenumber means anything.
+4. ``find_anchors``      -- S(nu) -> a finite list of positions, with a minimum
+                            separation that encodes the experiment's resolving
+                            power and a prominence floor that rejects ripples on
+                            shoulders.
+
+None of this is a differentiation target: the component count and the peak
+picker are discrete by nature. Its sensitivity is measured by re-running under
+a grid of hyperparameters and reporting anchor stability, which is cheap
+(seconds) and honest. The anchors it produces are a HYPOTHESIS about the
+sample and leave this library as a model-spec artifact, minted by
+``tcat-peaks-ir``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Decomposition:
+    scores: np.ndarray       # (n_frames, k)  time traces  U * S
+    loadings: np.ndarray     # (n_wn, k)      spectral shapes  V
+    evr: np.ndarray          # (k,)           explained variance ratio
+
+
+def centred_svd(matrix: np.ndarray, explained_variance: float | None = 0.999) -> Decomposition:
+    """PCA of ``matrix`` ``(n_frames, n_wn)`` -- a sample is one FRAME.
+
+    ``explained_variance`` in (0, 1) keeps the smallest number of components
+    whose cumulative ratio reaches it; ``None`` keeps all. Full SVD, no
+    randomisation, so the result is a deterministic function of the input.
+    """
+    X = np.asarray(matrix, dtype=np.float64)
+    if X.ndim != 2:
+        raise ValueError(f"expected a 2-D (frames, wavenumber) matrix, got shape {X.shape}")
+    Xc = X - X.mean(axis=0, keepdims=True)
+    U, s, Vt = np.linalg.svd(Xc, full_matrices=False)
+    total = float(np.sum(s ** 2))
+    evr = s ** 2 / total if total > 0 else np.zeros_like(s)
+    if explained_variance is None:
+        k = len(s)
+    else:
+        if not 0.0 < explained_variance < 1.0:
+            raise ValueError("explained_variance must be in (0, 1) or None")
+        k = int(np.searchsorted(np.cumsum(evr), explained_variance)) + 1
+        k = min(k, len(s))
+    return Decomposition(scores=U[:, :k] * s[:k], loadings=Vt[:k].T.copy(), evr=evr[:k].copy())
+
+
+def pearson(a: np.ndarray, b: np.ndarray) -> float:
+    """Pearson correlation with a guard against a zero-variance input."""
+    a = (a - a.mean()) / (a.std() + 1e-12)
+    b = (b - b.mean()) / (b.std() + 1e-12)
+    return float(np.mean(a * b))
+
+
+def lag_autocorrelation(scores: np.ndarray, lag: int) -> np.ndarray:
+    """``r_k(lag)`` for every column of ``scores``; 0.0 where the trace is shorter than the lag."""
+    lag = int(lag)
+    if lag < 1:
+        raise ValueError("lag must be >= 1")
+    out = np.zeros(scores.shape[1])
+    for k in range(scores.shape[1]):
+        s = scores[:, k]
+        out[k] = pearson(s[:-lag], s[lag:]) if lag < len(s) else 0.0
+    return out
+
+
+def autocorrelation_function(trace: np.ndarray, lag_max: int) -> np.ndarray:
+    """Normalised autocorrelation at lags 0..lag_max, for inspecting the lag choice."""
+    x = trace - trace.mean()
+    den = float(np.dot(x, x))
+    return np.array([np.dot(x[: len(x) - L], x[L:]) / den for L in range(lag_max + 1)])
+
+
+@dataclass(frozen=True)
+class Saliency:
+    values: np.ndarray            # (n_wn,)
+    weights: np.ndarray           # (k,) evr_k * |r_k|^2
+    r: np.ndarray                 # (k,)
+    kept: np.ndarray              # (k,) bool -- passed the |r| threshold
+    decomposition: Decomposition
+
+
+def saliency(matrix: np.ndarray, *, explained_variance: float = 0.999, lag: int = 10,
+             r_threshold: float = 0.1, r_power: float = 2.0) -> Saliency:
+    """S(nu) = sum_{k: |r_k| > r_threshold} evr_k |r_k|^r_power |V_k(nu)|.
+
+    The absolute value on the loading is essential: PC sign is arbitrary and a
+    band that DECAYS has a negative loading and is as real as one that grows.
+    """
+    dec = centred_svd(matrix, explained_variance)
+    r = lag_autocorrelation(dec.scores, lag)
+    weights = dec.evr * np.abs(r) ** r_power
+    kept = np.abs(r) > r_threshold
+    S = np.zeros(dec.loadings.shape[0])
+    for k in np.flatnonzero(kept):
+        S += weights[k] * np.abs(dec.loadings[:, k])
+    return Saliency(values=S, weights=weights, r=r, kept=kept, decomposition=dec)
+
+
+def find_anchors(wavenumber: np.ndarray, values: np.ndarray, *, min_separation: float = 20.0,
+                 prominence_fraction: float = 0.1) -> np.ndarray:
+    """Peak positions of ``values(wavenumber)``, ascending in wavenumber.
+
+    ``min_separation`` is in wavenumber units and is converted with the MEDIAN
+    absolute spacing, because the axis may be descending and need not be
+    uniform. ``prominence_fraction`` multiplies the median of ``values``.
+    """
+    from scipy.signal import find_peaks
+
+    wavenumber = np.asarray(wavenumber, dtype=float)
+    values = np.asarray(values, dtype=float)
+    dx = float(np.median(np.abs(np.diff(wavenumber))))
+    distance = int(np.ceil(min_separation / dx))
+    idx, _ = find_peaks(values, distance=distance, prominence=float(np.median(values)) * prominence_fraction)
+    return np.sort(wavenumber[idx])
+
+
+def nearest_distances(positions: np.ndarray) -> np.ndarray:
+    """Distance from each SORTED position to its nearest neighbour; endpoints take their one gap."""
+    x = np.asarray(positions, dtype=float)
+    n = len(x)
+    if n <= 1:
+        return np.zeros(n)
+    gaps = np.diff(x)
+    out = np.empty(n)
+    out[0], out[-1] = gaps[0], gaps[-1]
+    if n > 2:
+        out[1:-1] = np.minimum(gaps[:-1], gaps[1:])
+    return out
