@@ -119,16 +119,22 @@ def verdict(ad: dict, fd: dict, *, tol=0.05):
     return ("verified" if ok else "fd"), audit
 
 
-def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, extra=None):
-    """``d areas / d eta`` and ``d areas / d y`` for every frame at once, by the IFT.
+def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, chunk=128):
+    """``d areas / d eta`` and ``d areas / d y`` for every frame, by the IFT, in chunks.
 
     ``Y`` ``(F, n)`` are the frames as FITTED (after the baseline, if any);
     ``thetas`` ``(F, 3p)`` their optima; ``free_masks`` ``(F, 3p)`` True where a
     column may move (``~FrameFit.refused_columns()``). Same shapes for every
     frame, so the Hessian solve is masked rather than sliced -- refused rows and
     columns are replaced by the identity and their right-hand sides zeroed,
-    which is the free-block solve without a ragged batch -- and the whole thing
-    is one ``jax.jit`` of a ``jax.vmap``.
+    which is the free-block solve without a ragged batch -- and each chunk is
+    one ``jax.jit`` of a ``jax.vmap``.
+
+    The data-side block is analytic, not differentiated: for a least-squares
+    objective L = 1/2 |m(theta) - y|^2 the gradient is g = J^T (m - y), so
+    dg/dy = -J^T exactly, with J = dm/dtheta. Forward-mode AD over the 778
+    entries of y was measured to exhaust memory on 1999 frames (killed, -9);
+    this is one Jacobian per frame instead.
 
     Returns ``d_eta`` ``(F, p)``, ``d_y`` ``(F, p, n)`` and the masked Hessian's
     condition number per frame. Sensitivity to anything upstream of ``y`` (the
@@ -139,13 +145,17 @@ def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, extra=
     from .lineshape import band_areas, profiles
 
     wn = jnp.asarray(wavenumber, dtype=jnp.float64)
-    Y = jnp.asarray(Y, dtype=jnp.float64)
-    thetas = jnp.asarray(thetas, dtype=jnp.float64)
-    free = jnp.asarray(free_masks, dtype=bool)
+    Y = np.asarray(Y, dtype=np.float64)
+    thetas = np.asarray(thetas, dtype=np.float64)
+    free_masks = np.asarray(free_masks, dtype=bool)
+    F = Y.shape[0]
     p = thetas.shape[1] // 3
 
+    def model(theta, e):
+        return profiles(wn, theta, e).sum(1)
+
     def objective(theta, y, e):
-        return 0.5 * jnp.sum((profiles(wn, theta, e).sum(1) - y) ** 2)
+        return 0.5 * jnp.sum((model(theta, e) - y) ** 2)
 
     def areas(theta, e):
         return band_areas(theta[p:2 * p], theta[2 * p:], e)
@@ -155,17 +165,19 @@ def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, extra=
         H = jax.hessian(objective, argnums=0)(theta, y, e)
         M = jnp.outer(m, m)
         Hm = jnp.where(M, H, 0.0) + jnp.diag(jnp.where(m, 0.0, 1.0))
-        g = lambda th, yy, ee: jax.grad(objective, argnums=0)(th, yy, ee)
-        dg_dy = jax.jacfwd(g, argnums=1)(theta, y, e)             # (3p, n)
-        dg_de = jax.jacfwd(g, argnums=2)(theta, y, e)             # (3p,)
+        J = jax.jacfwd(model, argnums=0)(theta, e)                # (n, 3p)
+        dg_dy = -J.T                                              # (3p, n), exact
+        dg_de = jax.jacfwd(lambda ee: jax.grad(objective, argnums=0)(theta, y, ee))(e)  # (3p,)
         dth_dy = -jnp.linalg.solve(Hm, jnp.where(m[:, None], dg_dy, 0.0))
         dth_de = -jnp.linalg.solve(Hm, jnp.where(m, dg_de, 0.0))
         dA_dth = jax.jacfwd(areas, argnums=0)(theta, e)           # (p, 3p)
         dA_de_explicit = jax.jacfwd(areas, argnums=1)(theta, e)   # (p,)
-        d_y = dA_dth @ dth_dy                                     # (p, n)
-        d_eta = dA_dth @ dth_de + dA_de_explicit                  # (p,)
-        cond = jnp.linalg.cond(Hm)
-        return d_eta, d_y, cond
+        return dA_dth @ dth_de + dA_de_explicit, dA_dth @ dth_dy, jnp.linalg.cond(Hm)
 
-    d_eta, d_y, cond = jax.jit(jax.vmap(one))(thetas, Y, free)
-    return np.asarray(d_eta), np.asarray(d_y), np.asarray(cond)
+    batched = jax.jit(jax.vmap(one))
+    d_eta = np.empty((F, p)); d_y = np.empty((F, p, Y.shape[1])); cond = np.empty(F)
+    for s in range(0, F, chunk):
+        sl = slice(s, min(s + chunk, F))
+        a, b, c = batched(jnp.asarray(thetas[sl]), jnp.asarray(Y[sl]), jnp.asarray(free_masks[sl]))
+        d_eta[sl], d_y[sl], cond[sl] = np.asarray(a), np.asarray(b), np.asarray(c)
+    return d_eta, d_y, cond
