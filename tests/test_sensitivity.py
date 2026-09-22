@@ -64,3 +64,46 @@ def test_an_inert_band_is_refused_rather_than_pseudo_inverted(synthetic):
 def test_the_verdict_falls_back_to_fd_and_says_so_when_the_tangent_disagrees():
     source, audit = verdict({"x": np.array([1.0, 2.0])}, {"x": np.array([1.0, 3.0])}, tol=0.05)
     assert source == "fd" and audit["x"]["rel_gap"] > 0.05
+
+
+def test_the_batched_asls_chain_equals_the_per_frame_loop_and_the_forward_is_unchanged(synthetic):
+    """The tool's asls sensitivity used to be a Python loop of one vjp and two jvps
+    per frame through the AsLS iteration; the batched form must give the same
+    numbers. Also pins that routing the solve through custom_linear_solve left
+    the FORWARD baseline bit-identical to a plain Cholesky solve."""
+    import jax
+    import jax.numpy as jnp
+
+    from tcat_spectra.baseline import asls, second_difference
+    from tcat_spectra.sensitivity import batched_asls_chain
+
+    rng = np.random.default_rng(4)
+    wn = synthetic["wn"]
+    A = np.stack([synthetic["bands"] * s + synthetic["baseline"] + 1e-3 * rng.standard_normal(len(wn))
+                  for s in (0.6, 1.0, 1.4)])
+    d_y = rng.standard_normal((3, 4, len(wn)))
+    lam, pp, it = 1e5, 0.01, 4
+
+    # forward: the custom_linear_solve route equals a plain Cholesky solve
+    y = jnp.asarray(A[0]); n = len(wn)
+    D = jnp.asarray(second_difference(n)); pen = lam * (D.T @ D); z = y
+    for _ in range(it):
+        w = jnp.where(y > z, pp, 1.0 - pp)
+        c, lower = jax.scipy.linalg.cho_factor(jnp.diag(w) + pen)
+        z = jax.scipy.linalg.cho_solve((c, lower), w * y)
+    assert np.array_equal(np.asarray(z), np.asarray(asls(y, lam, pp, it)))
+
+    # derivatives: batched == the loop it replaced
+    fn = lambda a, l, q: a - asls(a, l, q, it)
+    ref_A = np.empty_like(d_y); ref_l = np.empty((3, 4)); ref_p = np.empty((3, 4))
+    for i in range(3):
+        a = jnp.asarray(A[i])
+        _, vjp = jax.vjp(lambda v: fn(v, lam, pp), a)
+        ref_A[i] = np.asarray(jax.vmap(lambda row: vjp(row)[0])(jnp.asarray(d_y[i])))
+        _, dl = jax.jvp(lambda l: fn(a, l, pp), (jnp.asarray(lam),), (jnp.asarray(1.0),))
+        _, dq = jax.jvp(lambda q: fn(a, lam, q), (jnp.asarray(pp),), (jnp.asarray(1.0),))
+        ref_l[i] = d_y[i] @ np.asarray(dl); ref_p[i] = d_y[i] @ np.asarray(dq)
+    d_A, d_lam, d_p = batched_asls_chain(A, d_y, lam=lam, p=pp, n_iter=it, chunk=2)
+    assert np.abs(d_A - ref_A).max() <= 1e-10
+    assert np.abs(d_lam - ref_l).max() <= 1e-10
+    assert np.abs(d_p - ref_p).max() <= 1e-10
