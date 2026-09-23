@@ -500,7 +500,7 @@ def _objective_parts_uncached(wavenumber, anchors_np, eta, basis=None, gas=None,
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None,
                    sigma=None, rho=0.0, warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10,
-                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None) -> list[FrameFit]:
+                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None, workers=None) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
@@ -538,6 +538,22 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     """
     if warm_start not in WARM_STARTS:
         raise ValueError(f"warm_start={warm_start!r}; known: {WARM_STARTS}")
+    # Frames are independent unless warm_start chains them, so the loop splits across
+    # processes with IDENTICAL results: same solver, same start, same box per frame,
+    # only the order of work changes. The vmapped Levenberg-Marquardt below was the
+    # other route and measured no faster (its path differs from TRF's on ~20 % of
+    # frames, landing on other local optima); this one keeps the optimum and the id.
+    # workers: None -> TCAT_WORKERS or half the cores; 0/1 -> in-process.
+    n_frames = int(np.atleast_2d(np.asarray(Y)).shape[0])
+    if workers is None:
+        import os
+        workers = int(os.environ.get("TCAT_WORKERS", max(1, (os.cpu_count() or 2) // 2)))
+    if workers and workers > 1 and n_frames >= 4 * workers and warm_start == "none" and start is None:
+        return _fit_frames_trf_pooled(wavenumber, Y, anchors, workers, dict(
+            eta=eta, centre_drift=centre_drift, fwhm_ceiling=fwhm_ceiling, fwhm_floor=fwhm_floor,
+            centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, basis=basis, gas=gas, sigma=sigma, rho=rho,
+            warm_start=warm_start, ftol=ftol, xtol=xtol, gtol=gtol, max_nfev=max_nfev, pins=pins,
+            area_pins=area_pins, shape=shape))
     from scipy.optimize import least_squares
 
 
@@ -574,6 +590,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
     if np.any(c_hi[:-1] >= c_lo[1:]):
         raise ValueError("adjacent centre boxes overlap; the ordering the solver relies on is not guaranteed")
+    gas_integral = None
     if n_g:
         from .gas import envelope
         wn_sorted = np.sort(np.asarray(wavenumber))
@@ -614,52 +631,221 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             u[p + j] = float(shape.height_for_area(a, u[2 * p + j], u[3 * p + j] if ne else None, eta))
         J_full = np.zeros((len(res.fun), len(u)))
         J_full[:, free_idx] = np.asarray(res.jac)
-        g = J_full.T @ res.fun
-        # Relative to the box: TRF's reflective steps land within ~1e-8 of a bound
-        # they are pressing on, never on it exactly.
-        tol = 1e-6 * np.where(np.isfinite(hi - lo), hi - lo, 1.0)
-        at_lo = u <= lo + tol
-        at_hi = u >= hi - tol
         held = np.zeros(len(u), bool); held[list(pins)] = True
-        at_lo |= held                                          # a held column is refused like a bound
-        # Projected gradient: on a bound, only the component pointing into the box counts.
-        proj = np.where(at_lo, np.minimum(g, 0.0), np.where(at_hi, np.maximum(g, 0.0), g))
-        proj[held] = 0.0
-        gnorm = float(np.linalg.norm(proj))
-        h = u[p:2 * p]
-        areas = np.asarray(area_fn(jnp.asarray(u)))
-        area_sigma = chi2 = None
-        if sigma is not None:
-            # Linearised conditional covariance on the FREE columns of the whitened
-            # Jacobian; a refused column (on a bound) contributes no variance.
-            # Free = not on a bound AND not a column of an inert band: a switched-off
-            # band's centre and width move nothing, so their columns are zero to
-            # rounding and inv(J^T J) through them is not large, it is garbage
-            # (fragile 23; found by a synthetic test whose linearised sigma came out
-            # 4x the profile's because of exactly this).
-            inert_h = h <= 1e-6 * y_max
-            free = ~(at_lo | at_hi)
-            free[: 3 * p] &= ~np.concatenate([inert_h, inert_h, inert_h])
-            J = J_full[:, free]
-            cov = np.zeros((len(u), len(u)))
-            try:
-                cov_f = np.linalg.inv(J.T @ J)
-                cov[np.ix_(free, free)] = cov_f
-            except np.linalg.LinAlgError:
-                cov[:] = np.nan
-            dA = np.asarray(area_jac(jnp.asarray(u)))                       # (p, len(u))
-            area_sigma = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", dA, cov, dA), 0.0))
-            chi2 = float(np.sum(res.fun ** 2))
-        off_g = 3 * p + ne
-        gas_vec = u[off_g:off_g + n_g].copy() if n_g else None
-        gas_areas = None
-        if n_g:
-            Ts, ws = gas.temperatures(gas_vec), gas.widths(gas_vec)
-            gas_areas = np.array([gas_vec[i] * gas_integral(s, Ts[i], ws[i]) for i, s in enumerate(gas.species)])
-        out.append(FrameFit(u[: 3 * p].copy(), areas, np.asarray(res.fun), bool(res.success),
-                            gnorm, (at_lo | at_hi)[: 3 * p], int(res.nfev),
-                            baseline_coefficients=(u[off_g + n_g:].copy() if n_b else None), y_max=y_max,
-                            gas=gas_vec, gas_areas=gas_areas, area_sigma=area_sigma, chi2=chi2,
-                            u=u.copy(), at_bound_full=(at_lo | at_hi), gas_templates=gas,
-                            shape_params=u[3 * p:3 * p + ne].copy(), shape=shape))
+        out.append(_frame_result(u, np.asarray(res.fun), J_full, lo, hi, held, int(res.nfev), bool(res.success),
+                                 p=p, ne=ne, n_g=n_g, n_b=n_b, gas=gas, shape=shape, area_fn=area_fn,
+                                 area_jac=area_jac, weighted=sigma is not None, y_max=y_max, gas_integral=gas_integral))
+    return out
+
+
+def _fit_chunk(args):
+    """Worker: one chunk of frames, in-process (workers=0), in a fresh interpreter."""
+    wavenumber, Y, anchors, kwargs = args
+    return fit_frames_trf(wavenumber, Y, anchors, workers=0, **kwargs)
+
+
+def _fit_frames_trf_pooled(wavenumber, Y, anchors, workers, kwargs) -> list[FrameFit]:
+    """Split the frames into ``workers`` contiguous chunks and fit them in a spawn
+    pool. Spawn, not fork: JAX must not be forked after it has initialised. Each
+    worker pays its JAX import once and finds the compiled graphs in the persistent
+    cache (tcat_spectra._jax), so the fixed cost is a few seconds per process."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    Y = np.atleast_2d(np.asarray(Y, dtype=float))
+    bounds = np.linspace(0, Y.shape[0], workers + 1).astype(int)
+    jobs = [(np.asarray(wavenumber, dtype=float), Y[a:b], np.asarray(anchors, dtype=float), kwargs)
+            for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
+    # A ProcessPoolExecutor raises BrokenProcessPool when a worker dies (a Pool.map
+    # hangs), and spawn needs an importable main: a caller running from stdin or an
+    # interactive kernel gets the in-process loop instead of a dead pool.
+    import sys
+    main = sys.modules.get("__main__")
+    if getattr(main, "__file__", None) in (None, "<stdin>") or not str(getattr(main, "__file__", "")).endswith(".py"):
+        return fit_frames_trf(wavenumber, Y, anchors, workers=0, **kwargs)
+    ctx = mp.get_context("spawn")
+    try:
+        with ProcessPoolExecutor(max_workers=len(jobs), mp_context=ctx) as pool:
+            parts = list(pool.map(_fit_chunk, jobs))
+    except Exception:                          # a broken pool falls back to the serial loop, same result
+        return fit_frames_trf(wavenumber, Y, anchors, workers=0, **kwargs)
+    return [f for part in parts for f in part]
+
+
+def _frame_result(u, fun, J_full, lo, hi, held, nfev, success, *, p, ne, n_g, n_b, gas, shape, area_fn, area_jac,
+                  weighted, y_max, gas_integral) -> FrameFit:
+    """Everything a fitter reports about one frame, from its optimum and Jacobian.
+    Shared by the per-frame TRF loop and the batched solver, so the two can only
+    differ in the optimum they reach, never in what they say about it."""
+    from ._jax import jnp
+
+    g = J_full.T @ fun
+    # Relative to the box: a reflective step lands within ~1e-8 of a bound it is
+    # pressing on, never on it exactly.
+    tol = 1e-6 * np.where(np.isfinite(hi - lo), hi - lo, 1.0)
+    at_lo = u <= lo + tol
+    at_hi = u >= hi - tol
+    at_lo |= held                                          # a held column is refused like a bound
+    # Projected gradient: on a bound, only the component pointing into the box counts.
+    proj = np.where(at_lo, np.minimum(g, 0.0), np.where(at_hi, np.maximum(g, 0.0), g))
+    proj[held] = 0.0
+    gnorm = float(np.linalg.norm(proj))
+    h = u[p:2 * p]
+    areas = np.asarray(area_fn(jnp.asarray(u)))
+    area_sigma = chi2 = None
+    if weighted:
+        # Linearised conditional covariance on the FREE columns of the whitened
+        # Jacobian; a refused column (on a bound) contributes no variance.
+        # Free = not on a bound AND not a column of an inert band: a switched-off
+        # band's centre and width move nothing, so their columns are zero to
+        # rounding and inv(J^T J) through them is not large, it is garbage
+        # (fragile 23; found by a synthetic test whose linearised sigma came out
+        # 4x the profile's because of exactly this).
+        inert_h = h <= 1e-6 * y_max
+        free = ~(at_lo | at_hi)
+        free[: 3 * p] &= ~np.concatenate([inert_h, inert_h, inert_h])
+        J = J_full[:, free]
+        cov = np.zeros((len(u), len(u)))
+        try:
+            cov_f = np.linalg.inv(J.T @ J)
+            cov[np.ix_(free, free)] = cov_f
+        except np.linalg.LinAlgError:
+            cov[:] = np.nan
+        dA = np.asarray(area_jac(jnp.asarray(u)))                       # (p, len(u))
+        area_sigma = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", dA, cov, dA), 0.0))
+        chi2 = float(np.sum(fun ** 2))
+    off_g = 3 * p + ne
+    gas_vec = u[off_g:off_g + n_g].copy() if n_g else None
+    gas_areas = None
+    if n_g:
+        Ts, ws = gas.temperatures(gas_vec), gas.widths(gas_vec)
+        gas_areas = np.array([gas_vec[i] * gas_integral(s, Ts[i], ws[i]) for i, s in enumerate(gas.species)])
+    return FrameFit(u[: 3 * p].copy(), areas, np.asarray(fun), bool(success), gnorm, (at_lo | at_hi)[: 3 * p], int(nfev),
+                    baseline_coefficients=(u[off_g + n_g:].copy() if n_b else None), y_max=y_max,
+                    gas=gas_vec, gas_areas=gas_areas, area_sigma=area_sigma, chi2=chi2,
+                    u=u.copy(), at_bound_full=(at_lo | at_hi), gas_templates=gas,
+                    shape_params=u[3 * p:3 * p + ne].copy(), shape=shape)
+
+
+def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0,
+                       centre_bounds=None, fwhm_bounds=None, basis=None, gas=None, sigma=None, rho=0.0,
+                       shape=None, max_iter=300, ftol=1e-10, xtol=1e-10, gtol=1e-8, chunk=256) -> list[FrameFit]:
+    """Every frame at once: a projected Levenberg-Marquardt in the fitter's scaled
+    variables, vmapped over frames. Solver name ``lm-jax-batched``.
+
+    The per-frame TRF loop spends its time in Python and scipy around a 778 x 20
+    problem (measured: ~30 ms a frame, 60 s of a 100 s band fit for 1999 frames);
+    the frames are independent and identical in shape, so one compiled kernel over
+    a chunk of them is the natural form. The step is Levenberg-Marquardt on the
+    free variables with the box handled by projection: a variable on a bound whose
+    gradient points outward is frozen for that step, the step is clipped to the
+    box, and it is accepted only if the cost falls (damping down by 3) or rejected
+    (damping up by 4). Termination on relative cost change under ``ftol``, a
+    projected gradient under ``gtol`` in scaled units, or ``max_iter``. Same box,
+    same scaling, same result assembly as ``fit_frames_trf``; the two are different
+    computations by construction.
+
+    MEASURED 2026-09-23 on the 2054 export (1999 frames, 5 bands + 2 templates):
+    not faster than the TRF loop once its termination rule was made sound (50 s vs
+    48 s fixed eta; 95 s vs 109 s split), and it lands on a different local optimum
+    on about 20 % of frames (chi-square ratios 0.83-1.25 against TRF) -- the
+    per-frame problem is multimodal and the two paths diverge. Kept, tested on a
+    synthetic spectrum, and NOT exposed as a tool solver; the speed-up that keeps
+    the optimum is the process pool in ``fit_frames_trf``.
+    """
+    from ._jax import jax, jnp
+    from .lineshape import DEFAULT_SHAPE
+
+    shape = shape or DEFAULT_SHAPE
+    wavenumber = np.asarray(wavenumber, dtype=float)
+    Y = np.atleast_2d(np.asarray(Y, dtype=float))
+    anchors_np = np.asarray(anchors, dtype=float)
+    p = len(anchors_np)
+    ne = shape.n_extra(p)
+    n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
+    n_g = 0 if gas is None else gas.n_params
+    c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchors_np, centre_drift, fwhm_ceiling, fwhm_floor, centre_bounds, fwhm_bounds)
+    residual, jacobian, _ = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho, shape=shape)
+    area_fn = jax.jit(lambda uu: shape.areas(uu[: 3 * p], uu[3 * p:3 * p + ne], eta))
+    area_jac = jax.jit(jax.jacfwd(area_fn))
+    if n_g:
+        from .gas import envelope
+        wn_sorted = np.sort(wavenumber)
+        trap = getattr(np, "trapezoid", None) or np.trapz
+
+        def gas_integral(s, T, w):
+            return float(trap(np.asarray(envelope(wn_sorted, s, T=T, width=w)), wn_sorted))
+    else:
+        gas_integral = None
+
+    F = Y.shape[0]
+    y_max = np.maximum(Y.max(axis=1), 1e-12)
+    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(y_max[i]), gas, n_b, shape) for i in range(F)]
+    LO = np.stack([b[0] for b in boxes]); HI = np.stack([b[1] for b in boxes]); XS = np.stack([b[2] for b in boxes])
+    U0 = np.stack([np.concatenate([initial_theta(wavenumber, Y[i], anchors_np), shape.extra_start(p, eta),
+                                   gas.start(float(y_max[i])) if n_g else np.zeros(0), np.zeros(n_b)]) for i in range(F)])
+    m = U0.shape[1]
+    span = np.where(np.isfinite(HI - LO), HI - LO, 1.0)
+    U0 = np.clip(U0, LO + 1e-9 * span, HI - 1e-9 * span)
+    lo_fin = np.where(np.isfinite(LO), LO, -1e300); hi_fin = np.where(np.isfinite(HI), HI, 1e300)
+
+    def cost(u, y):
+        r = residual(u, y)
+        return 0.5 * jnp.sum(r * r)
+
+    def one(u0, y, lo, hi, xs):
+        tol = 1e-6 * jnp.where(jnp.isfinite(hi - lo), hi - lo, 1.0)
+
+        def body(state):
+            u, mu, c, it, done = state
+            r = residual(u, y)
+            J = jacobian(u, y) * xs[None, :]                       # scaled columns
+            g = J.T @ r
+            frozen = ((u <= lo + tol) & (g > 0)) | ((u >= hi - tol) & (g < 0))
+            Jf = jnp.where(frozen[None, :], 0.0, J)
+            A = Jf.T @ Jf
+            diag = jnp.where(frozen, 1.0, jnp.maximum(jnp.diag(A), 1e-12))
+            A = A + jnp.diag(mu * diag) + jnp.diag(jnp.where(frozen, 1.0, 0.0))
+            gf = jnp.where(frozen, 0.0, g)
+            dz = -jnp.linalg.solve(A, gf)
+            u_try = jnp.clip(u + dz * xs, lo, hi)
+            c_try = cost(u_try, y)
+            accept = c_try < c
+            u_new = jnp.where(accept, u_try, u)
+            mu_new = jnp.where(accept, jnp.maximum(mu / 3.0, 1e-15), mu * 4.0)
+            c_new = jnp.where(accept, c_try, c)
+            gproj = jnp.where(frozen, 0.0, g)
+            # A small gain means convergence only when the step was a near-Gauss-Newton
+            # one (small damping) -- a heavily damped step gains little because it is
+            # short, not because the optimum is near. Measured on the export before this
+            # rule: 22 % of frames stopped with chi-square up to 25 % above TRF's.
+            step_scaled = jnp.linalg.norm(jnp.where(frozen, 0.0, dz))
+            small_gain = accept & (mu <= 1e-2) & ((c - c_try) <= ftol * jnp.maximum(c, 1e-300))
+            small_step = accept & (mu <= 1e-2) & (step_scaled <= xtol * (jnp.linalg.norm(u / xs) + xtol))
+            done_new = small_gain | small_step | (jnp.linalg.norm(gproj) < gtol * jnp.maximum(jnp.sqrt(2 * c), 1e-300)) | (mu_new > 1e12)
+            return u_new, mu_new, c_new, it + 1, done_new
+
+        def cond(state):
+            u, mu, c, it, done = state
+            return (~done) & (it < max_iter)
+
+        c0 = cost(u0, y)
+        u, mu, c, it, done = jax.lax.while_loop(cond, body, (u0, 1e-3, c0, 0, False))
+        r = residual(u, y)
+        J = jacobian(u, y)
+        return u, r, J, it, done
+
+    solve = jax.jit(jax.vmap(one))
+    out = []
+    for s0 in range(0, F, chunk):
+        sl = slice(s0, min(s0 + chunk, F))
+        Us, Rs, Js, its, dones = solve(jnp.asarray(U0[sl]), jnp.asarray(Y[sl]), jnp.asarray(lo_fin[sl]),
+                                       jnp.asarray(hi_fin[sl]), jnp.asarray(XS[sl]))
+        Us, Rs, Js, its, dones = map(np.asarray, (Us, Rs, Js, its, dones))
+        for k in range(Us.shape[0]):
+            i = s0 + k
+            out.append(_frame_result(Us[k], Rs[k], Js[k], LO[i], HI[i], np.zeros(m, bool), int(its[k]), bool(dones[k]),
+                                     p=p, ne=ne, n_g=n_g, n_b=n_b, gas=gas, shape=shape, area_fn=area_fn,
+                                     area_jac=area_jac, weighted=sigma is not None, y_max=float(y_max[i]),
+                                     gas_integral=gas_integral))
     return out

@@ -55,3 +55,21 @@ def test_free_eta_is_fitted_per_band_and_its_column_is_refused_when_inert():
     refused = f.refused_columns_full()
     assert refused[3 * 2 + 1]                      # the inert band's eta moves nothing
     assert len(f.u) == 8
+
+
+def test_the_process_pool_reproduces_the_serial_per_frame_fit_bit_for_bit():
+    """Workers only split the loop; the optimum, the Jacobian and every reported number
+    must be the serial ones. Frames are tiny so the pool's fixed cost dominates -- the
+    point here is equality, not speed."""
+    rng = np.random.default_rng(5)
+    x = np.linspace(1900.0, 2200.0, 120)
+    F = 16
+    Y = np.stack([np.asarray(profiles(x, np.array([2000.0, 2100.0, 0.04 + 0.01 * np.sin(t), 0.03, 20.0, 25.0]), 0.5)).sum(axis=1)
+                  for t in np.linspace(0, 3, F)]) + 5e-4 * rng.standard_normal((F, len(x)))
+    sig = np.full(len(x), 5e-4)
+    serial = fit_frames_trf(x, Y, np.array([2000.0, 2100.0]), sigma=sig, workers=0)
+    pooled = fit_frames_trf(x, Y, np.array([2000.0, 2100.0]), sigma=sig, workers=2)
+    assert len(pooled) == F
+    for a, b in zip(serial, pooled):
+        assert np.array_equal(a.u, b.u) and np.array_equal(a.areas, b.areas) and np.array_equal(a.area_sigma, b.area_sigma)
+        assert a.chi2 == b.chi2 and a.n_steps == b.n_steps

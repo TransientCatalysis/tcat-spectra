@@ -103,18 +103,29 @@ def fd_refit_check(refit, areas_at, phi: dict, names, *, rel_step=1e-3, abs_step
     return out
 
 
-def verdict(ad: dict, fd: dict, *, tol=0.05):
+def verdict(ad: dict, fd: dict, *, tol=0.05, inert: dict | None = None):
     """Per-component agreement. A gap under ``tol`` (relative to the larger
     magnitude, floored) verifies the tangent; otherwise the FD column is what
-    gets reported, labelled."""
+    gets reported, labelled.
+
+    ``inert[name]`` is a boolean mask of bands the fit switched off on that frame.
+    They are left out of the gap: an inert band has no tangent (its columns are
+    refused, so the IFT reports zero), while a finite-difference REFIT is free to
+    leave the bound and land somewhere else -- a discontinuity, not a derivative.
+    Measured 2026-09-23: a split fit's audit read a relative gap of 1.0 on one frame
+    entirely from a band whose area was 0.0000 +- 0.0007. The per-band gaps are
+    kept in the record so the excluded band is visible."""
     audit = {}
     ok = True
     for name, col in fd.items():
         a = np.asarray(ad[name]).reshape(-1)
         f = np.asarray(col).reshape(-1)
-        scale = max(np.max(np.abs(a)), np.max(np.abs(f)), 1e-12)
-        gap = float(np.max(np.abs(a - f)) / scale)
-        audit[name] = {"ad": a.tolist(), "fd": f.tolist(), "rel_gap": gap}
+        live = np.ones(a.shape, bool) if not inert or name not in inert else ~np.asarray(inert[name], bool).reshape(-1)
+        scale = max(np.max(np.abs(a[live])) if live.any() else 0.0, np.max(np.abs(f[live])) if live.any() else 0.0, 1e-12)
+        per_band = np.abs(a - f) / scale
+        gap = float(np.max(per_band[live])) if live.any() else 0.0
+        audit[name] = {"ad": a.tolist(), "fd": f.tolist(), "rel_gap": gap, "per_band_gap": per_band.tolist(),
+                       "inert_excluded": [int(i) for i in np.flatnonzero(~live)]}
         ok = ok and gap <= tol
     return ("verified" if ok else "fd"), audit
 

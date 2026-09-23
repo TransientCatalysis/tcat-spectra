@@ -42,10 +42,9 @@ class CoupledFit:
 def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                        fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None, sigma=None,
                        rho=0.0, max_nfev=60, chunk=128, ftol=1e-8, xtol=1e-8, gtol=1e-8, shape=None) -> CoupledFit:
+    # gtol is accepted for signature compatibility; termination is on the objective's gain
+    # and the projected step (a banded Gauss-Newton has no separate gradient test).
     """Refit every frame jointly from the per-frame optima ``warm`` (list of FrameFit)."""
-    from scipy.optimize import least_squares
-    from scipy.sparse import block_diag, csr_matrix, diags, vstack
-
     from ._jax import jax, jnp
 
     shape = shape or DEFAULT_SHAPE
@@ -69,42 +68,119 @@ def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, cen
     eps = 1e-9 * np.where(np.isfinite(HI - LO), HI - LO, 1.0)
     U0 = np.clip(U0, LO + eps, HI - eps)
 
-    # Second differences along time, per parameter, in the fitter's scales.
+    # ---- the penalty operator: second differences along time, per parameter, in the
+    # fitter's scales. P is ((F-2) m) x (F m); the normal matrix J^T J + P^T P is banded
+    # with upper bandwidth 2m (a frame's own block plus the +-2-frame coupling of P).
+    from scipy.sparse import csr_matrix
+    from scipy.linalg import solveh_banded
+
     sq = np.sqrt(smoothness)
     rows, cols, vals = [], [], []
     r = 0
     for t in range(1, F - 1):
         for k in range(m):
-            for dt, c in ((-1, 1.0), (0, -2.0), (1, 1.0)):
-                rows.append(r); cols.append((t + dt) * m + k); vals.append(sq * c / XS[t * m + k])
+            for dt, coef in ((-1, 1.0), (0, -2.0), (1, 1.0)):
+                rows.append(r); cols.append((t + dt) * m + k); vals.append(sq * coef / XS[t * m + k])
             r += 1
-    D2 = csr_matrix((vals, (rows, cols)), shape=(r, F * m))
+    P = csr_matrix((vals, (rows, cols)), shape=(r, F * m))
+    PtP = (P.T @ P).tocoo()
+    bw = 2 * m                                                  # upper bandwidth
+    N = F * m
+    pen_band = np.zeros((bw + 1, N))
+    for i, j, v in zip(PtP.row, PtP.col, PtP.data):
+        if i <= j:
+            pen_band[bw + i - j, j] += v
 
     res_v = jax.jit(jax.vmap(residual, in_axes=(0, 0)))
     jac_v = jax.jit(jax.vmap(jacobian, in_axes=(0, 0)))
     Yj = jnp.asarray(Y)
 
-    def fun(Uflat):
-        U = Uflat.reshape(F, m)
-        parts = [np.asarray(res_v(jnp.asarray(U[i:i + chunk]), Yj[i:i + chunk])).ravel() for i in range(0, F, chunk)]
-        return np.concatenate(parts + [D2 @ Uflat])
-
-    def jac(Uflat):
-        U = Uflat.reshape(F, m)
-        blocks = []
+    def frame_parts(U):
+        """Residuals (F, n), Jacobians (F, n, m) for every frame, in chunks."""
+        R = np.empty((F, Y.shape[1])); J = np.empty((F, Y.shape[1], m))
         for i in range(0, F, chunk):
-            J = np.asarray(jac_v(jnp.asarray(U[i:i + chunk]), Yj[i:i + chunk]))     # (c, n, m)
-            blocks.extend(csr_matrix(J[k]) for k in range(J.shape[0]))
-        return vstack([block_diag(blocks, format="csr"), D2], format="csr")
+            sl = slice(i, min(i + chunk, F))
+            R[sl] = np.asarray(res_v(jnp.asarray(U[sl]), Yj[sl]))
+            J[sl] = np.asarray(jac_v(jnp.asarray(U[sl]), Yj[sl]))
+        return R, J
 
-    res = least_squares(fun, U0, jac=jac, bounds=(LO, HI), method="trf", tr_solver="lsmr", x_scale=XS,
-                        ftol=ftol, xtol=xtol, gtol=gtol, max_nfev=max_nfev)
+    def objective(Uflat):
+        R = np.concatenate([np.asarray(res_v(jnp.asarray(Uflat.reshape(F, m)[i:i + chunk]), Yj[i:i + chunk])).ravel()
+                            for i in range(0, F, chunk)])
+        return 0.5 * float(R @ R) + 0.5 * float(np.sum((P @ Uflat) ** 2)), float(R @ R)
+
+    # ---- projected Gauss-Newton with a banded Cholesky solve. The generic TRF + LSMR
+    # route measured 566 s for 60 iterations on 1999 frames and stopped unconverged; the
+    # normal equations of this problem are block-tridiagonal in frames and solve in
+    # milliseconds, so each iteration costs one pass of per-frame Jacobians.
+    Uflat = U0.copy()
+    tol_b = 1e-6 * np.where(np.isfinite(HI - LO), HI - LO, 1.0)
+    phi, chi2_now = objective(Uflat)
+    converged = False
+    nfev = 0
+    for it in range(max_nfev):
+        R, J = frame_parts(Uflat.reshape(F, m))
+        nfev += 1
+        g_data = np.einsum("fnm,fn->fm", J, R).ravel()
+        g = g_data + P.T @ (P @ Uflat)
+        frozen = ((Uflat <= LO + tol_b) & (g > 0)) | ((Uflat >= HI - tol_b) & (g < 0))
+        # banded normal matrix: per-frame J^T J blocks on offsets 0..m-1, plus the penalty
+        G = np.einsum("fnm,fnk->fmk", J, J)                     # (F, m, m)
+        band = pen_band.copy()
+        for off in range(m):
+            # entries H[i, i+off] within a frame: i = f*m + k, j = i + off, k + off < m
+            for k in range(m - off):
+                band[bw - off, np.arange(F) * m + k + off] += G[:, k, k + off]
+        # freeze active-bound variables: identity row/column, zero right-hand side
+        if frozen.any():
+            idx = np.flatnonzero(frozen)
+            for off in range(0, bw + 1):
+                # zero the couplings of frozen columns (upper storage: band[bw-off, j] = H[j-off, j])
+                jj = idx[idx - off >= 0]
+                band[bw - off, jj] = 0.0
+                ii = idx[idx + off < N]
+                band[bw - off, ii + off] = 0.0
+            band[bw, idx] = 1.0
+        rhs = -np.where(frozen, 0.0, g)
+        band[bw] += 1e-12 * np.maximum(band[bw], 1.0)          # a hair of ridge against exact singularity
+        try:
+            delta = solveh_banded(band, rhs, lower=False)
+        except np.linalg.LinAlgError:
+            band[bw] += 1e-6 * np.maximum(band[bw], 1.0)
+            delta = solveh_banded(band, rhs, lower=False)
+        delta[frozen] = 0.0
+        # backtracking on the full objective, projected onto the box
+        alpha = 1.0
+        accepted = False
+        for _ in range(12):
+            U_try = np.clip(Uflat + alpha * delta, LO, HI)
+            phi_try, chi2_try = objective(U_try)
+            if phi_try < phi:
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            converged = True                                    # no descent along the GN direction: at a stationary point of the box problem
+            break
+        gain = phi - phi_try
+        Uflat, phi, chi2_now = U_try, phi_try, chi2_try
+        if gain <= ftol * max(phi, 1e-300) or np.max(np.abs(alpha * delta) / np.maximum(XS, 1e-300)) <= xtol:
+            converged = True
+            break
+    R, J = frame_parts(Uflat.reshape(F, m))
+
+    class _Res:                                                 # what the result assembly below reads
+        pass
+    res = _Res()
+    res.x = Uflat
+    res.fun = np.concatenate([R.ravel(), P @ Uflat])
+    res.success = converged
+    res.nfev = nfev
     U = res.x.reshape(F, m)
     r_data = res.fun[: F * n].reshape(F, n)
     chi2_data = float(np.sum(r_data ** 2))
     penalty = float(np.sum(res.fun[F * n:] ** 2))
-    r0 = fun(U0)
-    chi2_start = float(np.sum(r0[: F * n] ** 2))
+    _, chi2_start = objective(U0)
     tol = 1e-6 * np.where(np.isfinite(HI - LO), HI - LO, 1.0)
     at_lo = (res.x <= LO + tol).reshape(F, m); at_hi = (res.x >= HI - tol).reshape(F, m)
     fits = []
