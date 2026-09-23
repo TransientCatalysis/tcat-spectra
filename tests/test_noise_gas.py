@@ -119,3 +119,30 @@ def test_the_shared_temperature_packs_one_column_and_an_inert_species_refuses_it
     refused = f.refused_columns_full()
     assert refused[3 + 2 + 1] and not refused[3 + 2 + 2]     # CO's width refused, CO2's kept
     assert not refused[3 + 2]                                 # the shared T stays: CO2 is live
+
+
+def test_a_pinned_column_is_held_and_removed_from_the_optimisation_and_the_profile_walks_an_inert_band():
+    """pins hold a packed column at a value (the kinetics stack's removal convention);
+    the profile of an area crosses on both sides for a real band, and for a band the
+    fit switched off it reports the lower side at its bound rather than never moving."""
+    from tcat_spectra.lineshape import profiles
+    from tcat_spectra.profile import profile_area
+
+    rng = np.random.default_rng(7)
+    wn = np.linspace(1900.0, 2200.0, 240)
+    truth = np.array([2000.0, 2100.0, 0.05, 0.0, 20.0, 20.0])           # second band absent
+    y = np.asarray(profiles(wn, truth, 0.5)).sum(axis=1) + 5e-4 * rng.standard_normal(len(wn))
+    sig = np.full(len(wn), 5e-4)
+    f = fit_frames_trf(wn, y[None], np.array([2000.0, 2100.0]), sigma=sig)[0]
+    held = fit_frames_trf(wn, y[None], np.array([2000.0, 2100.0]), sigma=sig, pins={2: 0.04})[0]
+    assert abs(held.u[2] - 0.04) < 1e-12 and held.at_bound_full[2] and held.chi2 > f.chi2
+    pr = profile_area(wn, y, np.array([2000.0, 2100.0]), 0, f, sigma=sig)
+    assert pr["state_lo"] == "crossed" and pr["state_hi"] == "crossed" and not pr["reference_moved"]
+    assert pr["area_lo"] < f.areas[0] < pr["area_hi"]
+    lin = 1.96 * f.area_sigma[0]
+    assert 0.6 < (pr["area_hi"] - pr["area_lo"]) / (2 * lin) < 1.6      # quadratic here, so they agree
+    pr2 = profile_area(wn, y, np.array([2000.0, 2100.0]), 1, f, sigma=sig)
+    assert pr2["state_lo"] in ("at_bound", "crossed") and pr2["state_hi"] == "crossed" and np.isfinite(pr2["area_hi"])
+    # An area pin holds the area itself: the implied height times the refit width.
+    held_a = fit_frames_trf(wn, y[None], np.array([2000.0, 2100.0]), sigma=sig, area_pins={0: 1.2})[0]
+    assert abs(held_a.areas[0] - 1.2) < 1e-9 and held_a.at_bound_full[2]

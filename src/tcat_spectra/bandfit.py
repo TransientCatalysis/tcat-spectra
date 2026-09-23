@@ -328,26 +328,54 @@ def whitener(sigma, rho):
     return apply
 
 
-def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=None, rho=0.0):
-    """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when sigma is given."""
+def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=None, rho=0.0, pins=None,
+                     area_pins=None):
+    """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when
+    sigma is given. ``pins`` = {index into the FULL packed vector: held value}: a held
+    column is REMOVED from the optimisation vector (the kinetics stack's convention,
+    fragile 48), which is what a profile likelihood needs. Returns (residual,
+    jacobian, free_idx): the callables take the FREE vector."""
     from ._jax import jax, jnp
 
     wavenumber = jnp.asarray(wavenumber, dtype=jnp.float64)
     basis_j = None if basis is None else jnp.asarray(basis, dtype=jnp.float64)
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
     p = len(anchors_np)
+    n_total = 3 * p + (gas.n_params if gas is not None else 0) + n_b
+    pins = dict(pins or {})
+    # An AREA pin holds ac * h * w for band j: h leaves the free vector and is
+    # recomputed from the (free) width, so a profile over the area asks about the
+    # area -- a profile over h alone walks the anticorrelated (h, w) valley and
+    # reads too narrow (measured on a synthetic band: 0.23x the linearised width).
+    area_pins = dict(area_pins or {})
+    from .lineshape import area_constant
+    ac = float(area_constant(eta))
+    for j in area_pins:
+        pins[p + j] = 0.0                                   # placeholder; overwritten in expand
+    free_idx = np.array([i for i in range(n_total) if i not in pins], dtype=int)
+    pin_idx = np.array(sorted(pins), dtype=int)
+    pin_val = jnp.asarray([pins[i] for i in pin_idx], dtype=jnp.float64)
     white = whitener(sigma, float(rho)) if sigma is not None else (lambda r: r)
+    free_j = jnp.asarray(free_idx)
 
-    def residual(u, y):
-        return white(_model_from_u(wavenumber, u, p, eta, basis_j, gas, n_b) - y)
+    def expand(u_free):
+        if not len(pin_idx):
+            return u_free
+        full = jnp.zeros(n_total, dtype=jnp.float64).at[free_j].set(u_free).at[jnp.asarray(pin_idx)].set(pin_val)
+        for j, a in area_pins.items():
+            full = full.at[p + j].set(a / (ac * full[2 * p + j]))
+        return full
 
-    return jax.jit(residual), jax.jit(jax.jacfwd(residual))
+    def residual(u_free, y):
+        return white(_model_from_u(wavenumber, expand(u_free), p, eta, basis_j, gas, n_b) - y)
+
+    return jax.jit(residual), jax.jit(jax.jacfwd(residual)), free_idx
 
 
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None,
                    sigma=None, rho=0.0, warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10,
-                   max_nfev=400) -> list[FrameFit]:
+                   max_nfev=400, pins=None, area_pins=None, start=None) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
@@ -401,7 +429,12 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap")
 
     n_g = 0 if gas is None else gas.n_params
-    residual, jacobian = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho)
+    residual, jacobian, free_idx = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho, pins,
+                                                    area_pins)
+    pins = dict(pins or {})
+    area_pins = dict(area_pins or {})
+    for j in area_pins:
+        pins.setdefault(p + j, None)                       # held, value known only after the solve
     ac = float(area_constant(eta))
     c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
@@ -429,7 +462,9 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             lo = np.concatenate([lo, np.zeros(g_), np.full(nT, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
             hi = np.concatenate([hi, np.full(g_, y_max), np.full(nT, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
         lo = np.concatenate([lo, np.full(n_b, -np.inf)]); hi = np.concatenate([hi, np.full(n_b, np.inf)])
-        if warm_start == "previous" and out:
+        if start is not None and not out:
+            theta0 = np.array(start, dtype=float).copy()      # a caller's full packed start (profiles, refits)
+        elif warm_start == "previous" and out:
             prev = out[-1]
             theta0 = np.concatenate([prev.theta, prev.gas if n_g else np.zeros(0),
                                      prev.baseline_coefficients if n_b else np.zeros(0)])
@@ -447,19 +482,30 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         if n_g:
             x_scale = np.concatenate([x_scale, np.full(gas.n, y_max), np.full(gas.n_T, 100.0), np.full(gas.n, 5.0)])
         x_scale = np.concatenate([x_scale, np.full(n_b, y_max)])
-        res = least_squares(lambda u: np.asarray(residual(u, y)), theta0,
-                            jac=lambda u: np.asarray(jacobian(u, y)), bounds=(lo, hi),
-                            method="trf", x_scale=x_scale, ftol=ftol, xtol=xtol, gtol=gtol,
+        for i_pin, v_pin in pins.items():                     # a held value sits where it is held
+            if v_pin is not None:
+                theta0[i_pin] = v_pin
+        res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx],
+                            jac=lambda uf: np.asarray(jacobian(uf, y)), bounds=(lo[free_idx], hi[free_idx]),
+                            method="trf", x_scale=x_scale[free_idx], ftol=ftol, xtol=xtol, gtol=gtol,
                             max_nfev=max_nfev)
-        u = res.x
-        g = res.jac.T @ res.fun
+        u = theta0.copy()
+        u[free_idx] = res.x
+        for j, a in area_pins.items():                        # the held area's implied height
+            u[p + j] = a / (ac * u[2 * p + j])
+        J_full = np.zeros((len(res.fun), len(u)))
+        J_full[:, free_idx] = np.asarray(res.jac)
+        g = J_full.T @ res.fun
         # Relative to the box: TRF's reflective steps land within ~1e-8 of a bound
         # they are pressing on, never on it exactly.
         tol = 1e-6 * np.where(np.isfinite(hi - lo), hi - lo, 1.0)
         at_lo = u <= lo + tol
         at_hi = u >= hi - tol
+        held = np.zeros(len(u), bool); held[list(pins)] = True
+        at_lo |= held                                          # a held column is refused like a bound
         # Projected gradient: on a bound, only the component pointing into the box counts.
         proj = np.where(at_lo, np.minimum(g, 0.0), np.where(at_hi, np.maximum(g, 0.0), g))
+        proj[held] = 0.0
         gnorm = float(np.linalg.norm(proj))
         h = u[p:2 * p]
         w = u[2 * p:3 * p]
@@ -468,8 +514,15 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         if sigma is not None:
             # Linearised conditional covariance on the FREE columns of the whitened
             # Jacobian; a refused column (on a bound) contributes no variance.
+            # Free = not on a bound AND not a column of an inert band: a switched-off
+            # band's centre and width move nothing, so their columns are zero to
+            # rounding and inv(J^T J) through them is not large, it is garbage
+            # (fragile 23; found by a synthetic test whose linearised sigma came out
+            # 4x the profile's because of exactly this).
+            inert_h = h <= 1e-6 * y_max
             free = ~(at_lo | at_hi)
-            J = np.asarray(res.jac)[:, free]
+            free[: 3 * p] &= ~np.concatenate([inert_h, inert_h, inert_h])
+            J = J_full[:, free]
             cov = np.zeros((len(u), len(u)))
             try:
                 cov_f = np.linalg.inv(J.T @ J)
