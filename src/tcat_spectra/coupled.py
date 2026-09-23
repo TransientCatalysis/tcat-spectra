@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .bandfit import FrameFit, _objective_parts, band_boxes, packed_box
-from .lineshape import area_constant
+from .lineshape import DEFAULT_SHAPE
 
 
 @dataclass
@@ -41,12 +41,14 @@ class CoupledFit:
 
 def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                        fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None, sigma=None,
-                       rho=0.0, max_nfev=60, chunk=128, ftol=1e-8, xtol=1e-8, gtol=1e-8) -> CoupledFit:
+                       rho=0.0, max_nfev=60, chunk=128, ftol=1e-8, xtol=1e-8, gtol=1e-8, shape=None) -> CoupledFit:
     """Refit every frame jointly from the per-frame optima ``warm`` (list of FrameFit)."""
     from scipy.optimize import least_squares
     from scipy.sparse import block_diag, csr_matrix, diags, vstack
 
     from ._jax import jax, jnp
+
+    shape = shape or DEFAULT_SHAPE
 
     if smoothness <= 0:
         raise ValueError("smoothness must be > 0; the per-frame fit is lambda = 0")
@@ -55,10 +57,12 @@ def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, cen
     anchors_np = np.asarray(anchors, float)
     p = len(anchors_np)
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
-    residual, jacobian, free_idx = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho)
+    ne = shape.n_extra(p)
+    residual, jacobian, free_idx = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho, shape=shape)
     m = len(free_idx)
     c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchors_np, centre_drift, fwhm_ceiling, fwhm_floor, centre_bounds, fwhm_bounds)
-    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(max(Y[i].max(), 1e-12)), gas, n_b) for i in range(F)]
+    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(max(Y[i].max(), 1e-12)), gas, n_b, shape) for i in range(F)]
+    area_fn = jax.jit(lambda uu: shape.areas(uu[: 3 * p], uu[3 * p:3 * p + ne], eta))
     LO = np.concatenate([b[0] for b in boxes]); HI = np.concatenate([b[1] for b in boxes])
     XS = np.concatenate([b[2] for b in boxes])
     U0 = np.concatenate([np.asarray(f.u, float) for f in warm])
@@ -96,7 +100,6 @@ def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, cen
     res = least_squares(fun, U0, jac=jac, bounds=(LO, HI), method="trf", tr_solver="lsmr", x_scale=XS,
                         ftol=ftol, xtol=xtol, gtol=gtol, max_nfev=max_nfev)
     U = res.x.reshape(F, m)
-    ac = float(area_constant(eta))
     r_data = res.fun[: F * n].reshape(F, n)
     chi2_data = float(np.sum(r_data ** 2))
     penalty = float(np.sum(res.fun[F * n:] ** 2))
@@ -107,20 +110,20 @@ def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, cen
     fits = []
     for i in range(F):
         u = U[i]
-        h, w = u[p:2 * p], u[2 * p:3 * p]
         w0 = warm[i]
-        gas_vec = u[3 * p:3 * p + (gas.n_params if gas is not None else 0)].copy() if gas is not None else None
+        off_g = 3 * p + ne
+        gas_vec = u[off_g:off_g + (gas.n_params if gas is not None else 0)].copy() if gas is not None else None
         gas_areas = None
         if gas is not None and w0.gas_areas is not None:
             # Rescale the warm start's integral (area per unit amplitude) by the new amplitude.
             per_amp = np.where(w0.gas[: gas.n] > 0, w0.gas_areas / np.maximum(w0.gas[: gas.n], 1e-300), 0.0)
             gas_areas = gas_vec[: gas.n] * per_amp
-        fits.append(FrameFit(u[: 3 * p].copy(), ac * h * w, r_data[i], bool(res.success), float("nan"),
+        fits.append(FrameFit(u[: 3 * p].copy(), np.asarray(area_fn(jnp.asarray(u))), r_data[i], bool(res.success), float("nan"),
                              (at_lo[i] | at_hi[i])[: 3 * p], int(res.nfev),
-                             baseline_coefficients=(u[3 * p + (gas.n_params if gas is not None else 0):].copy() if n_b else None),
+                             baseline_coefficients=(u[off_g + (gas.n_params if gas is not None else 0):].copy() if n_b else None),
                              y_max=w0.y_max, gas=gas_vec, gas_areas=gas_areas, area_sigma=w0.area_sigma,
                              chi2=float(np.sum(r_data[i] ** 2)), u=u.copy(), at_bound_full=(at_lo[i] | at_hi[i]),
-                             gas_templates=gas))
+                             gas_templates=gas, shape_params=u[3 * p:3 * p + ne].copy(), shape=shape))
     A0 = np.array([f.areas for f in warm]); A1 = np.array([f.areas for f in fits])
     rough = lambda A: np.sqrt(np.mean(np.diff(A, n=2, axis=0) ** 2, axis=0)) if F > 2 else np.zeros(p)
     return CoupledFit(fits, float(smoothness), chi2_data, penalty, chi2_start, int(res.nfev), bool(res.success),

@@ -144,3 +144,12 @@ def fit_temperature(wavenumber, Y, species: str, *, window_cm1: float = 80.0, si
         except np.linalg.LinAlgError:
             pass
     return float(res.x[0]), sigma_T, float(res.x[1]), float(np.sum(res.fun ** 2)), int(Ym.size)
+
+
+def fit_run_parameters(wavenumber, Y, species, **kw):
+    """The run's gas temperature AND instrument line width from one resolved species,
+    jointly over frames: ``(T, sigma_T, width, chi2, n_obs)``. Both are properties of
+    the run (the cell temperature; the spectrometer's resolution and apodisation) and
+    are held for every species once measured here. Same computation as
+    ``fit_temperature``, named for what it returns."""
+    return fit_temperature(wavenumber, Y, species, **kw)

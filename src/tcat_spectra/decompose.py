@@ -214,3 +214,84 @@ def saliency_maf(matrix: np.ndarray, *, n_components: int = 5, r_threshold: floa
     for k in np.flatnonzero(kept):
         S += weights[k] * np.abs(dec.loadings[:, k])
     return Saliency(values=S, weights=weights, r=r, kept=kept, decomposition=dec)
+
+
+def segment_frames(matrix: np.ndarray, *, min_fraction: float = 0.05, n_components: int = 2,
+                   max_segments: int = 6, k_mad: float = 5.0) -> list[tuple[int, int]]:
+    """Split a run into regimes wherever its leading time traces are in transit.
+
+    A discovery run over a whole experiment weights every frame by its variance,
+    so a species present only in one regime (after a switch, during a dose) can
+    fall under the prominence floor of the whole-run saliency. Segmenting first
+    and discovering per segment removes that bias without anyone naming the
+    regimes by hand.
+
+    The criterion is physical rather than statistical: a regime is a stretch in
+    which the spectrum is quasi-steady, a transition is a stretch in which it
+    moves. The traces are the leading ``n_components`` centred-SVD scores plus the
+    total absorbance, standardised; the SPEED is the norm of their frame-to-frame
+    change, smoothed over the minimum segment length; frames are "in transit"
+    where the smoothed speed exceeds the run's median speed by ``k_mad`` robust
+    standard deviations. Steady runs and transit runs shorter than
+    ``min_fraction`` of the frames are merged into their neighbours, the result is
+    capped at ``max_segments`` by merging the shortest, and the segments are
+    returned as half-open ``(start, stop)`` pairs covering the run in order.
+
+    Why not a change-point model: piecewise-constant and piecewise-linear BIC
+    segmentation were both tried and both cut every ramp into slivers of the
+    minimum length, because a ramp is neither constant nor straight and the
+    residual it leaves is far above the noise floor. An experiment that is one
+    long transient (a PRBS run) has a large median speed and comes back whole,
+    which is the right answer: it has one regime.
+    """
+    X = np.asarray(matrix, dtype=float)
+    F = X.shape[0]
+    if F < 6:
+        return [(0, F)]
+    dec = centred_svd(X)
+    k = min(n_components, dec.scores.shape[1])
+    traces = np.column_stack([dec.scores[:, :k], X.sum(axis=1)])
+    traces = (traces - traces.mean(axis=0)) / np.maximum(traces.std(axis=0), 1e-12)
+    min_len = max(int(np.ceil(min_fraction * F)), 3)
+    w = max(min_len // 2, 1)
+    kernel = np.ones(w) / w
+
+    def running_mean(v):
+        return np.convolve(np.pad(v, (w // 2, w - 1 - w // 2), mode="edge"), kernel, mode="valid")
+
+    # Smooth the traces BEFORE differencing: the speed of a noisy trace is set by
+    # its noise, and on a baseline-corrected movie (a lower envelope of the noise)
+    # that floor reached the transit speed itself. A run's regimes are a property
+    # of its slow motion; the running mean over half the minimum segment keeps it.
+    traces = np.column_stack([running_mean(traces[:, j]) for j in range(traces.shape[1])])
+    speed = np.linalg.norm(np.diff(traces, axis=0), axis=1)
+    smooth = running_mean(speed)
+    med = float(np.median(smooth))
+    mad = float(np.median(np.abs(smooth - med))) * 1.4826
+    transit = smooth > med + k_mad * max(mad, 1e-12)
+    transit = np.concatenate([transit, transit[-1:]])            # speed has F-1 entries; the last frame follows its neighbour
+    # runs of equal state
+    bounds = [0] + [i for i in range(1, F) if transit[i] != transit[i - 1]] + [F]
+    segs = [[bounds[i], bounds[i + 1]] for i in range(len(bounds) - 1)]
+    # merge runs shorter than min_len into the shorter neighbour, then cap the count
+    def merge_shortest(segs, pred):
+        while len(segs) > 1:
+            lengths = [b - a for a, b in segs]
+            i = int(np.argmin(lengths))
+            if not pred(lengths[i], len(segs)):
+                return segs
+            if i == 0:
+                segs[1][0] = segs[0][0]; del segs[0]
+            elif i == len(segs) - 1:
+                segs[-2][1] = segs[-1][1]; del segs[-1]
+            else:
+                left, right = segs[i - 1], segs[i + 1]
+                if (left[1] - left[0]) <= (right[1] - right[0]):
+                    left[1] = segs[i][1]
+                else:
+                    right[0] = segs[i][0]
+                del segs[i]
+        return segs
+    segs = merge_shortest(segs, lambda length, n: length < min_len)
+    segs = merge_shortest(segs, lambda length, n: n > max_segments)
+    return [(int(a), int(b)) for a, b in segs]

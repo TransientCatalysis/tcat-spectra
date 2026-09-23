@@ -107,18 +107,28 @@ def test_a_dataset_level_temperature_is_recovered_from_synthetic_frames_and_held
     assert abs(f.gas_areas[0] - amps[-1] * np.trapezoid(env, wn)) / (amps[-1] * np.trapezoid(env, wn)) < 0.1
 
 
-def test_the_shared_temperature_packs_one_column_and_an_inert_species_refuses_its_width():
+def test_the_shared_temperature_and_width_pack_one_column_each_and_an_inert_species_refuses_its_own_columns():
+    """Default: [amp_1..g, T, width] -- one temperature and one instrument width for
+    every species. Per-species widths refuse the width of a switched-off species;
+    a held width or temperature packs no column at all."""
     g = GasTemplates(("co", "co2"))
-    assert g.n_T == 1 and g.n_params == 5
-    vec = np.array([0.0, 0.02, 400.0, 6.0, 8.0])
-    assert np.allclose(g.temperatures(vec), [400.0, 400.0]) and np.allclose(g.widths(vec), [6.0, 8.0])
+    assert g.n_T == 1 and g.n_W == 1 and g.n_params == 4
+    vec = np.array([0.0, 0.02, 400.0, 6.0])
+    assert np.allclose(g.temperatures(vec), [400.0, 400.0]) and np.allclose(g.widths(vec), [6.0, 6.0])
+    held = GasTemplates(("co", "co2"), T_fixed=394.0, width_fixed=7.0)
+    assert held.n_params == 2 and np.allclose(held.widths(np.array([0.1, 0.2])), [7.0, 7.0])
+    per = GasTemplates(("co", "co2"), shared_width=False)
+    assert per.n_params == 5
     from tcat_spectra.bandfit import FrameFit
+    vec_per = np.array([0.0, 0.02, 400.0, 6.0, 8.0])
     f = FrameFit(theta=np.array([2000.0, 0.1, 10.0]), areas=np.array([1.0]), residual=np.zeros(4), converged=True,
-                 grad_norm=0.0, at_bound=np.zeros(3, bool), n_steps=1, y_max=0.1, gas=vec,
-                 u=np.concatenate([[2000.0, 0.1, 10.0], vec]), at_bound_full=np.zeros(8, bool), gas_templates=g)
+                 grad_norm=0.0, at_bound=np.zeros(3, bool), n_steps=1, y_max=0.1, gas=vec_per,
+                 u=np.concatenate([[2000.0, 0.1, 10.0], vec_per]), at_bound_full=np.zeros(8, bool), gas_templates=per,
+                 shape_params=np.zeros(0))
     refused = f.refused_columns_full()
     assert refused[3 + 2 + 1] and not refused[3 + 2 + 2]     # CO's width refused, CO2's kept
     assert not refused[3 + 2]                                 # the shared T stays: CO2 is live
+
 
 
 def test_a_pinned_column_is_held_and_removed_from_the_optimisation_and_the_profile_walks_an_inert_band():

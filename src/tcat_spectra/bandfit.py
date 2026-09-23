@@ -101,7 +101,15 @@ class GasTemplates:
     T0: float = 400.0
     width0: float = 6.0
     shared_temperature: bool = True
-    T_fixed: float | None = None     # a dataset-level temperature (gas.fit_temperature); no T column is fitted
+    T_fixed: float | None = None       # a run-level temperature (gas.fit_run_parameters); no T column is fitted
+    # The line width is the INSTRUMENT's (resolution and apodisation) plus pressure
+    # broadening that is small beside it at these resolutions, so it too is one
+    # number for the spectrometer, shared by every species and held for the run once
+    # a resolved species has measured it. Left per species and per frame it followed
+    # whatever the template could not fit (measured: CO at 5 cm-1 with resolved
+    # rotational structure the instrument cannot have shown).
+    shared_width: bool = True
+    width_fixed: float | None = None
 
     @property
     def n(self) -> int:
@@ -114,8 +122,14 @@ class GasTemplates:
         return 1 if self.shared_temperature else len(self.species)
 
     @property
+    def n_W(self) -> int:
+        if self.width_fixed is not None:
+            return 0
+        return 1 if self.shared_width else len(self.species)
+
+    @property
     def n_params(self) -> int:
-        return 2 * len(self.species) + self.n_T
+        return len(self.species) + self.n_T + self.n_W
 
     def temperatures(self, gas_vec):
         """Per-species temperature from a packed gas vector (broadcasts the shared one)."""
@@ -127,7 +141,22 @@ class GasTemplates:
 
     def widths(self, gas_vec):
         g = self.n
-        return np.asarray(gas_vec)[g + self.n_T:g + self.n_T + g]
+        if self.width_fixed is not None:
+            return np.full(g, float(self.width_fixed))
+        W = np.asarray(gas_vec)[g + self.n_T:g + self.n_T + self.n_W]
+        return np.repeat(W, g) if self.shared_width else W
+
+    def lower(self):
+        return np.concatenate([np.zeros(self.n), np.full(self.n_T, self.T_bounds[0]), np.full(self.n_W, self.width_bounds[0])])
+
+    def upper(self, y_max):
+        return np.concatenate([np.full(self.n, y_max), np.full(self.n_T, self.T_bounds[1]), np.full(self.n_W, self.width_bounds[1])])
+
+    def start(self, y_max):
+        return np.concatenate([np.full(self.n, 0.1 * y_max), np.full(self.n_T, self.T0), np.full(self.n_W, self.width0)])
+
+    def scale(self, y_max):
+        return np.concatenate([np.full(self.n, y_max), np.full(self.n_T, 100.0), np.full(self.n_W, 5.0)])
 
 
 @dataclass
@@ -145,9 +174,11 @@ class FrameFit:
     gas_areas: np.ndarray | None = None                # (g,) amplitude x integral of the unit envelope
     area_sigma: np.ndarray | None = None               # (p,) linearised conditional sigma of each area (needs sigma)
     chi2: float | None = None                          # whitened residual sum of squares (needs sigma)
-    u: np.ndarray | None = None                        # the FULL packed optimum [theta, gas, baseline coefficients]
+    u: np.ndarray | None = None                        # the FULL packed optimum [theta, shape extra, gas, baseline coefficients]
     at_bound_full: np.ndarray | None = None            # (len(u),) bool
     gas_templates: "GasTemplates | None" = None        # the packing `gas` follows
+    shape_params: np.ndarray | None = None             # (shape.n_extra(p),) per-band eta or asymmetry, else empty
+    shape: "Shape | None" = None                       # the line-shape family the packing follows
 
     def refused_columns_full(self) -> np.ndarray:
         """`refused_columns()` extended over the full packed vector: gas and baseline
@@ -156,18 +187,25 @@ class FrameFit:
             return self.refused_columns()
         out = self.at_bound_full.copy()
         p = self.n_bands
+        ne = 0 if self.shape_params is None else int(self.shape_params.size)
         out[: 3 * p] |= self.refused_columns()
+        if ne:                                                  # an inert band's shape parameter moves nothing either
+            out[3 * p:3 * p + ne] |= self.inert_bands()
+        off = 3 * p + ne
         if self.gas is not None and self.gas.size and self.gas_templates is not None:
             gt = self.gas_templates
             g = gt.n
             inert = self.gas[:g] <= 1e-6 * self.y_max          # amplitude switched off
-            for i in np.flatnonzero(inert):                    # its width moves nothing ...
-                out[3 * p + g + gt.n_T + i] = True
+            if gt.n_W == g:                                     # its own width moves nothing ...
+                for i in np.flatnonzero(inert):
+                    out[off + g + gt.n_T + i] = True
+            elif gt.n_W == 1 and bool(np.all(inert)):
+                out[off + g + gt.n_T] = True
             if gt.n_T == g:                                     # ... nor its own temperature
                 for i in np.flatnonzero(inert):
-                    out[3 * p + g + i] = True
+                    out[off + g + i] = True
             elif gt.n_T == 1 and bool(np.all(inert)):           # a shared T with every amplitude off
-                out[3 * p + g] = True
+                out[off + g] = True
         return out
 
     @property
@@ -263,7 +301,7 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
 
 # ----------------------------------------------------------------- resolution
 
-def resolution_scores(wavenumber, theta, eta=0.5) -> np.ndarray:
+def resolution_scores(wavenumber, theta, eta=0.5, shape=None, extra=None) -> np.ndarray:
     """Gunnar Sly's geometric resolution metric R_i in [0, 1], per band.
 
     R_i = integral max(V_i - sum_{j != i} V_j, 0) / integral V_i : the fraction
@@ -272,10 +310,12 @@ def resolution_scores(wavenumber, theta, eta=0.5) -> np.ndarray:
     about noise and nothing about whether the anchor set is right.
     """
     from ._jax import jnp
-    from .lineshape import profiles
+    from .lineshape import DEFAULT_SHAPE
 
+    shape = shape or DEFAULT_SHAPE
     x = np.asarray(wavenumber, dtype=float)
-    P = np.asarray(profiles(jnp.asarray(x), jnp.asarray(theta), eta))
+    P = np.asarray(shape.profiles(jnp.asarray(x), jnp.asarray(theta),
+                                  jnp.asarray(extra if extra is not None else np.zeros(0)), eta))
     total = P.sum(axis=1)
     order = np.argsort(x)
     out = np.zeros(P.shape[1])
@@ -291,21 +331,27 @@ def resolution_scores(wavenumber, theta, eta=0.5) -> np.ndarray:
 
 # ------------------------------------------------------------ TRF (scipy + AD)
 
-def _model_from_u(wavenumber, u, p, eta, basis_j=None, gas=None, n_b=0):
-    """The full model of one frame from the packed vector u = [theta (3p), gas (gas.n_params), baseline coeffs (n_b)]."""
+def _model_from_u(wavenumber, u, p, eta, basis_j=None, gas=None, n_b=0, shape=None):
+    """The full model of one frame from the packed vector
+    u = [theta (3p), shape extra (shape.n_extra(p)), gas (gas.n_params), baseline coeffs (n_b)]."""
     from ._jax import jnp
     from .gas import envelope
-    from .lineshape import profiles
+    from .lineshape import DEFAULT_SHAPE
 
+    shape = shape or DEFAULT_SHAPE
+    ne = shape.n_extra(p)
     theta = u[: 3 * p]
-    total = profiles(wavenumber, theta, eta).sum(axis=1)
-    off = 3 * p
+    total = shape.profiles(wavenumber, theta, u[3 * p:3 * p + ne], eta).sum(axis=1)
+    off = 3 * p + ne
     if gas is not None and gas.n:
-        g, nT = gas.n, gas.n_T
-        amps, temps, widths = u[off:off + g], u[off + g:off + g + nT], u[off + g + nT:off + 2 * g + nT]
+        g, nT, nW = gas.n, gas.n_T, gas.n_W
+        amps = u[off:off + g]
+        temps = u[off + g:off + g + nT]
+        widths = u[off + g + nT:off + g + nT + nW]
         for i, s in enumerate(gas.species):
             T_i = gas.T_fixed if nT == 0 else temps[0 if nT == 1 else i]
-            total = total + amps[i] * envelope(wavenumber, s, T=T_i, width=widths[i])
+            w_i = gas.width_fixed if nW == 0 else widths[0 if nW == 1 else i]
+            total = total + amps[i] * envelope(wavenumber, s, T=T_i, width=w_i)
         off += gas.n_params
     if basis_j is not None and n_b:
         total = total + basis_j @ u[off:off + n_b]
@@ -330,19 +376,22 @@ def whitener(sigma, rho):
     return apply
 
 
-def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0):
-    """Bounds and TRF scales of the packed vector [theta (3p), gas, baseline] for one
-    frame. x_scale: centres in cm-1, heights in absorbance, widths in cm-1 -- three
-    scales two orders apart; TRF's scaling makes the trust region round."""
+def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None):
+    """Bounds and TRF scales of the packed vector [theta (3p), shape extra, gas, baseline]
+    for one frame. x_scale: centres in cm-1, heights in absorbance, widths in cm-1 --
+    three scales two orders apart; TRF's scaling makes the trust region round."""
+    from .lineshape import DEFAULT_SHAPE
+
+    shape = shape or DEFAULT_SHAPE
     p = len(c_lo)
-    lo = np.concatenate([c_lo, np.zeros(p), w_lo])
-    hi = np.concatenate([c_hi, np.full(p, y_max), w_hi])
-    x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0)])
+    e_lo, e_hi = shape.extra_bounds(p)
+    lo = np.concatenate([c_lo, np.zeros(p), w_lo, e_lo])
+    hi = np.concatenate([c_hi, np.full(p, y_max), w_hi, e_hi])
+    x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0), shape.extra_scale(p)])
     if gas is not None and gas.n:
-        g_, nT = gas.n, gas.n_T
-        lo = np.concatenate([lo, np.zeros(g_), np.full(nT, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
-        hi = np.concatenate([hi, np.full(g_, y_max), np.full(nT, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
-        x_scale = np.concatenate([x_scale, np.full(g_, y_max), np.full(nT, 100.0), np.full(g_, 5.0)])
+        lo = np.concatenate([lo, gas.lower()])
+        hi = np.concatenate([hi, gas.upper(y_max)])
+        x_scale = np.concatenate([x_scale, gas.scale(y_max)])
     lo = np.concatenate([lo, np.full(n_b, -np.inf)])
     hi = np.concatenate([hi, np.full(n_b, np.inf)])
     x_scale = np.concatenate([x_scale, np.full(n_b, y_max)])
@@ -361,8 +410,45 @@ def band_boxes(anchors_np, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0, 
     return c_lo, c_hi, w_lo, w_hi, d
 
 
+_OBJECTIVE_CACHE: dict = {}
+_OBJECTIVE_CACHE_MAX = 64
+
+
+def _digest(a):
+    import hashlib
+    if a is None:
+        return None
+    arr = np.ascontiguousarray(np.asarray(a, dtype=float))
+    return hashlib.blake2b(arr.tobytes(), digest_size=8).hexdigest() + f":{arr.shape}"
+
+
 def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=None, rho=0.0, pins=None,
-                     area_pins=None):
+                     area_pins=None, shape=None):
+    """Compiled residual and Jacobian for one frame layout, cached by everything that
+    shapes the graph. The graph depends on the NUMBER of bands, the gas and baseline
+    configuration, the shape family, the whitening and the pin pattern -- not on the
+    anchors' values -- so a BIC sweep or a profile walk that visits many anchor sets
+    of the same size compiles once (measured: a discovery run on a 400-frame synthetic
+    movie took 7 minutes, most of it JAX compilation, before this cache)."""
+    from .lineshape import DEFAULT_SHAPE
+
+    shape_k = (shape or DEFAULT_SHAPE).kind
+    gas_k = None if gas is None else (gas.species, gas.n_T, gas.n_W, gas.T_fixed, gas.width_fixed)
+    key = (_digest(wavenumber), len(anchors_np), float(eta), _digest(basis), gas_k, _digest(sigma), float(rho),
+           tuple(sorted((int(k), float(v)) for k, v in (pins or {}).items())),
+           tuple(sorted((int(k), float(v)) for k, v in (area_pins or {}).items())), shape_k)
+    hit = _OBJECTIVE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out = _objective_parts_uncached(wavenumber, anchors_np, eta, basis, gas, sigma, rho, pins, area_pins, shape)
+    if len(_OBJECTIVE_CACHE) >= _OBJECTIVE_CACHE_MAX:
+        _OBJECTIVE_CACHE.pop(next(iter(_OBJECTIVE_CACHE)))
+    _OBJECTIVE_CACHE[key] = out
+    return out
+
+
+def _objective_parts_uncached(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=None, rho=0.0, pins=None,
+                              area_pins=None, shape=None):
     """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when
     sigma is given. ``pins`` = {index into the FULL packed vector: held value}: a held
     column is REMOVED from the optimisation vector (the kinetics stack's convention,
@@ -373,16 +459,18 @@ def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=No
     wavenumber = jnp.asarray(wavenumber, dtype=jnp.float64)
     basis_j = None if basis is None else jnp.asarray(basis, dtype=jnp.float64)
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
+    from .lineshape import DEFAULT_SHAPE
+
+    shape = shape or DEFAULT_SHAPE
     p = len(anchors_np)
-    n_total = 3 * p + (gas.n_params if gas is not None else 0) + n_b
+    ne = shape.n_extra(p)
+    n_total = 3 * p + ne + (gas.n_params if gas is not None else 0) + n_b
     pins = dict(pins or {})
-    # An AREA pin holds ac * h * w for band j: h leaves the free vector and is
-    # recomputed from the (free) width, so a profile over the area asks about the
-    # area -- a profile over h alone walks the anticorrelated (h, w) valley and
-    # reads too narrow (measured on a synthetic band: 0.23x the linearised width).
+    # An AREA pin holds the area of band j: h leaves the free vector and is
+    # recomputed from the (free) width and shape parameter, so a profile over the
+    # area asks about the area -- a profile over h alone walks the anticorrelated
+    # (h, w) valley and reads too narrow (measured on a synthetic band: 0.23x).
     area_pins = dict(area_pins or {})
-    from .lineshape import area_constant
-    ac = float(area_constant(eta))
     for j in area_pins:
         pins[p + j] = 0.0                                   # placeholder; overwritten in expand
     free_idx = np.array([i for i in range(n_total) if i not in pins], dtype=int)
@@ -396,11 +484,12 @@ def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=No
             return u_free
         full = jnp.zeros(n_total, dtype=jnp.float64).at[free_j].set(u_free).at[jnp.asarray(pin_idx)].set(pin_val)
         for j, a in area_pins.items():
-            full = full.at[p + j].set(a / (ac * full[2 * p + j]))
+            extra_j = full[3 * p + j] if ne else None
+            full = full.at[p + j].set(shape.height_for_area(a, full[2 * p + j], extra_j, eta))
         return full
 
     def residual(u_free, y):
-        return white(_model_from_u(wavenumber, expand(u_free), p, eta, basis_j, gas, n_b) - y)
+        return white(_model_from_u(wavenumber, expand(u_free), p, eta, basis_j, gas, n_b, shape) - y)
 
     return jax.jit(residual), jax.jit(jax.jacfwd(residual)), free_idx
 
@@ -408,7 +497,7 @@ def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=No
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None,
                    sigma=None, rho=0.0, warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10,
-                   max_nfev=400, pins=None, area_pins=None, start=None) -> list[FrameFit]:
+                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
@@ -448,7 +537,6 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         raise ValueError(f"warm_start={warm_start!r}; known: {WARM_STARTS}")
     from scipy.optimize import least_squares
 
-    from .lineshape import area_constant
 
     wavenumber = np.asarray(wavenumber, dtype=float)
     Y = np.atleast_2d(np.asarray(Y, dtype=float))
@@ -461,14 +549,22 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     if centre_drift >= 0.5:
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap")
 
+    from ._jax import jax, jnp
+    from .lineshape import DEFAULT_SHAPE
+
+    shape = shape or DEFAULT_SHAPE
+    ne = shape.n_extra(p)
     n_g = 0 if gas is None else gas.n_params
     residual, jacobian, free_idx = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho, pins,
-                                                    area_pins)
+                                                    area_pins, shape)
     pins = dict(pins or {})
     area_pins = dict(area_pins or {})
     for j in area_pins:
         pins.setdefault(p + j, None)                       # held, value known only after the solve
-    ac = float(area_constant(eta))
+    # Areas and their Jacobian come from the shape, by AD, so a new family cannot
+    # leave a hand-written derivative behind (the split form's cosh did, once).
+    area_fn = jax.jit(lambda uu: shape.areas(uu[: 3 * p], uu[3 * p:3 * p + ne], eta))
+    area_jac = jax.jit(jax.jacfwd(area_fn))
     c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
     w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
@@ -488,18 +584,17 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     for i in range(Y.shape[0]):
         y = Y[i]
         y_max = float(max(y.max(), 1e-12))
-        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b)
+        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b, shape)
         if start is not None and not out:
             theta0 = np.array(start, dtype=float).copy()      # a caller's full packed start (profiles, refits)
         elif warm_start == "previous" and out:
             prev = out[-1]
-            theta0 = np.concatenate([prev.theta, prev.gas if n_g else np.zeros(0),
+            theta0 = np.concatenate([prev.theta, prev.shape_params if ne else np.zeros(0), prev.gas if n_g else np.zeros(0),
                                      prev.baseline_coefficients if n_b else np.zeros(0)])
         else:
-            theta0 = initial_theta(wavenumber, y, anchors_np)
+            theta0 = np.concatenate([initial_theta(wavenumber, y, anchors_np), shape.extra_start(p, eta)])
             if n_g:
-                g_ = gas.n
-                theta0 = np.concatenate([theta0, np.full(g_, 0.1 * y_max), np.full(gas.n_T, gas.T0), np.full(g_, gas.width0)])
+                theta0 = np.concatenate([theta0, gas.start(y_max)])
             theta0 = np.concatenate([theta0, np.zeros(n_b)])
         nb0 = len(theta0) - n_b
         theta0[:nb0] = np.clip(theta0[:nb0], lo[:nb0] + 1e-9 * (hi[:nb0] - lo[:nb0]), hi[:nb0] - 1e-9 * (hi[:nb0] - lo[:nb0]))
@@ -513,7 +608,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         u = theta0.copy()
         u[free_idx] = res.x
         for j, a in area_pins.items():                        # the held area's implied height
-            u[p + j] = a / (ac * u[2 * p + j])
+            u[p + j] = float(shape.height_for_area(a, u[2 * p + j], u[3 * p + j] if ne else None, eta))
         J_full = np.zeros((len(res.fun), len(u)))
         J_full[:, free_idx] = np.asarray(res.jac)
         g = J_full.T @ res.fun
@@ -529,8 +624,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         proj[held] = 0.0
         gnorm = float(np.linalg.norm(proj))
         h = u[p:2 * p]
-        w = u[2 * p:3 * p]
-        areas = ac * h * w
+        areas = np.asarray(area_fn(jnp.asarray(u)))
         area_sigma = chi2 = None
         if sigma is not None:
             # Linearised conditional covariance on the FREE columns of the whitened
@@ -550,19 +644,19 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
                 cov[np.ix_(free, free)] = cov_f
             except np.linalg.LinAlgError:
                 cov[:] = np.nan
-            dA = np.zeros((p, len(u)))
-            dA[np.arange(p), p + np.arange(p)] = ac * w
-            dA[np.arange(p), 2 * p + np.arange(p)] = ac * h
+            dA = np.asarray(area_jac(jnp.asarray(u)))                       # (p, len(u))
             area_sigma = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", dA, cov, dA), 0.0))
             chi2 = float(np.sum(res.fun ** 2))
-        gas_vec = u[3 * p:3 * p + n_g].copy() if n_g else None
+        off_g = 3 * p + ne
+        gas_vec = u[off_g:off_g + n_g].copy() if n_g else None
         gas_areas = None
         if n_g:
             Ts, ws = gas.temperatures(gas_vec), gas.widths(gas_vec)
             gas_areas = np.array([gas_vec[i] * gas_integral(s, Ts[i], ws[i]) for i, s in enumerate(gas.species)])
         out.append(FrameFit(u[: 3 * p].copy(), areas, np.asarray(res.fun), bool(res.success),
                             gnorm, (at_lo | at_hi)[: 3 * p], int(res.nfev),
-                            baseline_coefficients=(u[3 * p + n_g:].copy() if n_b else None), y_max=y_max,
+                            baseline_coefficients=(u[off_g + n_g:].copy() if n_b else None), y_max=y_max,
                             gas=gas_vec, gas_areas=gas_areas, area_sigma=area_sigma, chi2=chi2,
-                            u=u.copy(), at_bound_full=(at_lo | at_hi), gas_templates=gas))
+                            u=u.copy(), at_bound_full=(at_lo | at_hi), gas_templates=gas,
+                            shape_params=u[3 * p:3 * p + ne].copy(), shape=shape))
     return out

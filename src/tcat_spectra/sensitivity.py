@@ -120,7 +120,7 @@ def verdict(ad: dict, fd: dict, *, tol=0.05):
 
 
 def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, chunk=128, gas=None,
-                               sigma=None, rho=0.0, basis=None):
+                               sigma=None, rho=0.0, basis=None, shape=None):
     """``d areas / d eta`` and ``d areas / d y`` for every frame, by the IFT, in chunks.
 
     ``Y`` ``(F, n)`` are the frames as FITTED (after a separate baseline, if any);
@@ -143,7 +143,9 @@ def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, chunk=
     """
     from ._jax import jax, jnp
     from .bandfit import _model_from_u, whitener
-    from .lineshape import band_areas
+    from .lineshape import DEFAULT_SHAPE
+
+    shape = shape or DEFAULT_SHAPE
 
     wn = jnp.asarray(wavenumber, dtype=jnp.float64)
     Y = np.asarray(Y, dtype=np.float64)
@@ -153,18 +155,23 @@ def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, chunk=
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
     basis_j = None if basis is None else jnp.asarray(basis, dtype=jnp.float64)
     n_g = 0 if gas is None else gas.n_params
-    p = (thetas.shape[1] - n_g - n_b) // 3
+    per_band = 3 + shape.n_extra(1)                        # columns per band in the packing
+    p = (thetas.shape[1] - n_g - n_b) // per_band
+    ne = shape.n_extra(p)
     white = whitener(sigma, float(rho)) if sigma is not None else (lambda r: r)
     Wmat = jnp.asarray(jax.jacfwd(white)(jnp.zeros(Y.shape[1]))) if sigma is not None else None
 
     def model(u, e):
-        return _model_from_u(wn, u, p, e, basis_j, gas, n_b)
+        return _model_from_u(wn, u, p, e, basis_j, gas, n_b, shape)
 
     def objective(u, y, e):
         return 0.5 * jnp.sum(white(model(u, e) - y) ** 2)
 
     def areas(u, e):
-        return band_areas(u[p:2 * p], u[2 * p:3 * p], e)
+        # Under free-eta the fixed eta enters nothing, so d(area)/d(eta) is exactly zero
+        # there -- the mixing is a fitted parameter and its uncertainty is in the
+        # conditional covariance instead. No special case needed: AD reports it.
+        return shape.areas(u[: 3 * p], u[3 * p:3 * p + ne], e)
 
     def one(u, y, m):
         e = jnp.asarray(eta, dtype=jnp.float64)
