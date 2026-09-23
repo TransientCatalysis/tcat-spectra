@@ -328,6 +328,37 @@ def whitener(sigma, rho):
     return apply
 
 
+def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0):
+    """Bounds and TRF scales of the packed vector [theta (3p), gas, baseline] for one
+    frame. x_scale: centres in cm-1, heights in absorbance, widths in cm-1 -- three
+    scales two orders apart; TRF's scaling makes the trust region round."""
+    p = len(c_lo)
+    lo = np.concatenate([c_lo, np.zeros(p), w_lo])
+    hi = np.concatenate([c_hi, np.full(p, y_max), w_hi])
+    x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0)])
+    if gas is not None and gas.n:
+        g_, nT = gas.n, gas.n_T
+        lo = np.concatenate([lo, np.zeros(g_), np.full(nT, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
+        hi = np.concatenate([hi, np.full(g_, y_max), np.full(nT, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
+        x_scale = np.concatenate([x_scale, np.full(g_, y_max), np.full(nT, 100.0), np.full(g_, 5.0)])
+    lo = np.concatenate([lo, np.full(n_b, -np.inf)])
+    hi = np.concatenate([hi, np.full(n_b, np.inf)])
+    x_scale = np.concatenate([x_scale, np.full(n_b, y_max)])
+    return lo, hi, x_scale
+
+
+def band_boxes(anchors_np, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None):
+    """The per-band centre and width boxes from the anchors (or the spec's explicit bounds)."""
+    p = len(anchors_np)
+    d = np.diff(anchors_np)
+    d = np.minimum(np.concatenate([[d[0]], d]), np.concatenate([d, [d[-1]]])) if p > 1 else np.array([50.0])
+    c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
+        else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
+    w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
+        else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    return c_lo, c_hi, w_lo, w_hi, d
+
+
 def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=None, rho=0.0, pins=None,
                      area_pins=None):
     """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when
@@ -455,13 +486,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     for i in range(Y.shape[0]):
         y = Y[i]
         y_max = float(max(y.max(), 1e-12))
-        lo = np.concatenate([c_lo, np.zeros(p), w_lo])
-        hi = np.concatenate([c_hi, np.full(p, y_max), w_hi])
-        if n_g:
-            g_, nT = gas.n, gas.n_T
-            lo = np.concatenate([lo, np.zeros(g_), np.full(nT, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
-            hi = np.concatenate([hi, np.full(g_, y_max), np.full(nT, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
-        lo = np.concatenate([lo, np.full(n_b, -np.inf)]); hi = np.concatenate([hi, np.full(n_b, np.inf)])
+        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b)
         if start is not None and not out:
             theta0 = np.array(start, dtype=float).copy()      # a caller's full packed start (profiles, refits)
         elif warm_start == "previous" and out:
@@ -476,12 +501,6 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             theta0 = np.concatenate([theta0, np.zeros(n_b)])
         nb0 = len(theta0) - n_b
         theta0[:nb0] = np.clip(theta0[:nb0], lo[:nb0] + 1e-9 * (hi[:nb0] - lo[:nb0]), hi[:nb0] - 1e-9 * (hi[:nb0] - lo[:nb0]))
-        # x_scale: centres in cm-1, heights in absorbance, widths in cm-1 -- three
-        # scales two orders apart; TRF's scaling makes the trust region round.
-        x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0)])
-        if n_g:
-            x_scale = np.concatenate([x_scale, np.full(gas.n, y_max), np.full(gas.n_T, 100.0), np.full(gas.n, 5.0)])
-        x_scale = np.concatenate([x_scale, np.full(n_b, y_max)])
         for i_pin, v_pin in pins.items():                     # a held value sits where it is held
             if v_pin is not None:
                 theta0[i_pin] = v_pin
