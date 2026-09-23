@@ -50,6 +50,7 @@ class SpectralArrays:
     frame: np.ndarray | None = None          # (n_frames,) int; default arange
     reference: np.ndarray | None = None      # (n_wn,)
     attrs: dict = field(default_factory=dict)
+    extra: dict = field(default_factory=dict)  # name -> array over the wavenumber axis (e.g. noise_sigma)
 
     def __post_init__(self) -> None:
         self.wavenumber = np.asarray(self.wavenumber, dtype=np.float64)
@@ -112,6 +113,11 @@ def write_spectra(path: str | Path, arrays: SpectralArrays) -> Path:
                                   compressors=codecs[1:], serializer=codecs[0])
             r[:] = arrays.reference
             r.attrs["quantity"] = "single_beam_intensity"
+        for name, value in sorted(arrays.extra.items()):
+            value = np.asarray(value, dtype=np.float64)
+            e = root.create_array(name, shape=value.shape, dtype="float64", chunks=value.shape,
+                                  compressors=codecs[1:], serializer=codecs[0])
+            e[...] = value
         root.attrs.update({k: v for k, v in arrays.attrs.items()})
         root.attrs["tcat_spectra_layout"] = 1
         # Write attrs out before zipping (zarr writes eagerly, but be explicit).
@@ -130,6 +136,8 @@ def read_spectra(path: str | Path) -> SpectralArrays:
         root = zarr.open_group(store=store, mode="r")
         values = root[VALUES_NAME]
         reference = root[REFERENCE_NAME][:] if REFERENCE_NAME in root else None
+        known = {VALUES_NAME, AXIS_NAME, FRAME_NAME, REFERENCE_NAME}
+        extra = {k: root[k][...] for k in root.array_keys() if k not in known}
         return SpectralArrays(
             wavenumber=root[AXIS_NAME][:],
             values=values[:],
@@ -137,6 +145,7 @@ def read_spectra(path: str | Path) -> SpectralArrays:
             frame=root[FRAME_NAME][:],
             reference=reference,
             attrs={k: v for k, v in root.attrs.items() if k != "tcat_spectra_layout"},
+            extra=extra,
         )
     finally:
         store.close()

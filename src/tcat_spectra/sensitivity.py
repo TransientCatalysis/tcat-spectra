@@ -103,75 +103,100 @@ def fd_refit_check(refit, areas_at, phi: dict, names, *, rel_step=1e-3, abs_step
     return out
 
 
-def verdict(ad: dict, fd: dict, *, tol=0.05):
+def verdict(ad: dict, fd: dict, *, tol=0.05, inert: dict | None = None):
     """Per-component agreement. A gap under ``tol`` (relative to the larger
     magnitude, floored) verifies the tangent; otherwise the FD column is what
-    gets reported, labelled."""
+    gets reported, labelled.
+
+    ``inert[name]`` is a boolean mask of bands the fit switched off on that frame.
+    They are left out of the gap: an inert band has no tangent (its columns are
+    refused, so the IFT reports zero), while a finite-difference REFIT is free to
+    leave the bound and land somewhere else -- a discontinuity, not a derivative.
+    Measured 2026-09-23: a split fit's audit read a relative gap of 1.0 on one frame
+    entirely from a band whose area was 0.0000 +- 0.0007. The per-band gaps are
+    kept in the record so the excluded band is visible."""
     audit = {}
     ok = True
     for name, col in fd.items():
         a = np.asarray(ad[name]).reshape(-1)
         f = np.asarray(col).reshape(-1)
-        scale = max(np.max(np.abs(a)), np.max(np.abs(f)), 1e-12)
-        gap = float(np.max(np.abs(a - f)) / scale)
-        audit[name] = {"ad": a.tolist(), "fd": f.tolist(), "rel_gap": gap}
+        live = np.ones(a.shape, bool) if not inert or name not in inert else ~np.asarray(inert[name], bool).reshape(-1)
+        scale = max(np.max(np.abs(a[live])) if live.any() else 0.0, np.max(np.abs(f[live])) if live.any() else 0.0, 1e-12)
+        per_band = np.abs(a - f) / scale
+        gap = float(np.max(per_band[live])) if live.any() else 0.0
+        audit[name] = {"ad": a.tolist(), "fd": f.tolist(), "rel_gap": gap, "per_band_gap": per_band.tolist(),
+                       "inert_excluded": [int(i) for i in np.flatnonzero(~live)]}
         ok = ok and gap <= tol
     return ("verified" if ok else "fd"), audit
 
 
-def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, chunk=128):
+def batched_area_sensitivities(wavenumber, Y, thetas, free_masks, *, eta, chunk=128, gas=None,
+                               sigma=None, rho=0.0, basis=None, shape=None):
     """``d areas / d eta`` and ``d areas / d y`` for every frame, by the IFT, in chunks.
 
-    ``Y`` ``(F, n)`` are the frames as FITTED (after the baseline, if any);
-    ``thetas`` ``(F, 3p)`` their optima; ``free_masks`` ``(F, 3p)`` True where a
-    column may move (``~FrameFit.refused_columns()``). Same shapes for every
-    frame, so the Hessian solve is masked rather than sliced -- refused rows and
-    columns are replaced by the identity and their right-hand sides zeroed,
-    which is the free-block solve without a ragged batch -- and each chunk is
-    one ``jax.jit`` of a ``jax.vmap``.
+    ``Y`` ``(F, n)`` are the frames as FITTED (after a separate baseline, if any);
+    ``thetas`` ``(F, m)`` their optima in the fitter's full packing
+    ``[bands (3p), gas (gas.n_params), baseline coefficients]``; ``free_masks`` ``(F, m)`` True
+    where a column may move. The objective is the fitter's own: the same model
+    (bands, gas templates, joint baseline) and the same AR(1) whitening, so the
+    stationarity condition being differentiated is the one the optimum satisfies.
+    Same shapes for every frame, so the Hessian solve is masked rather than sliced --
+    refused rows and columns are replaced by the identity and their right-hand sides
+    zeroed, which is the free-block solve without a ragged batch -- and each chunk
+    is one ``jax.jit`` of a ``jax.vmap``.
 
     The data-side block is analytic, not differentiated: for a least-squares
-    objective L = 1/2 |m(theta) - y|^2 the gradient is g = J^T (m - y), so
-    dg/dy = -J^T exactly, with J = dm/dtheta. Forward-mode AD over the 778
-    entries of y was measured to exhaust memory on 1999 frames (killed, -9);
-    this is one Jacobian per frame instead.
+    objective in whitened residuals L = 1/2 |W (m(theta) - y)|^2 the gradient is
+    g = (WJ)^T W (m - y), so dg/dy = -(WJ)^T W exactly, with J = dm/dtheta.
 
     Returns ``d_eta`` ``(F, p)``, ``d_y`` ``(F, p, n)`` and the masked Hessian's
-    condition number per frame. Sensitivity to anything upstream of ``y`` (the
-    reference spectrum, a baseline's hyperparameters) follows by the chain rule
-    from ``d_y``, which is why it is the one Jacobian worth carrying.
+    condition number per frame.
     """
     from ._jax import jax, jnp
-    from .lineshape import band_areas, profiles
+    from .bandfit import _model_from_u, whitener
+    from .lineshape import DEFAULT_SHAPE
+
+    shape = shape or DEFAULT_SHAPE
 
     wn = jnp.asarray(wavenumber, dtype=jnp.float64)
     Y = np.asarray(Y, dtype=np.float64)
     thetas = np.asarray(thetas, dtype=np.float64)
     free_masks = np.asarray(free_masks, dtype=bool)
     F = Y.shape[0]
-    p = thetas.shape[1] // 3
+    n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
+    basis_j = None if basis is None else jnp.asarray(basis, dtype=jnp.float64)
+    n_g = 0 if gas is None else gas.n_params
+    per_band = 3 + shape.n_extra(1)                        # columns per band in the packing
+    p = (thetas.shape[1] - n_g - n_b) // per_band
+    ne = shape.n_extra(p)
+    white = whitener(sigma, float(rho)) if sigma is not None else (lambda r: r)
+    Wmat = jnp.asarray(jax.jacfwd(white)(jnp.zeros(Y.shape[1]))) if sigma is not None else None
 
-    def model(theta, e):
-        return profiles(wn, theta, e).sum(1)
+    def model(u, e):
+        return _model_from_u(wn, u, p, e, basis_j, gas, n_b, shape)
 
-    def objective(theta, y, e):
-        return 0.5 * jnp.sum((model(theta, e) - y) ** 2)
+    def objective(u, y, e):
+        return 0.5 * jnp.sum(white(model(u, e) - y) ** 2)
 
-    def areas(theta, e):
-        return band_areas(theta[p:2 * p], theta[2 * p:], e)
+    def areas(u, e):
+        # Under free-eta the fixed eta enters nothing, so d(area)/d(eta) is exactly zero
+        # there -- the mixing is a fitted parameter and its uncertainty is in the
+        # conditional covariance instead. No special case needed: AD reports it.
+        return shape.areas(u[: 3 * p], u[3 * p:3 * p + ne], e)
 
-    def one(theta, y, m):
+    def one(u, y, m):
         e = jnp.asarray(eta, dtype=jnp.float64)
-        H = jax.hessian(objective, argnums=0)(theta, y, e)
+        H = jax.hessian(objective, argnums=0)(u, y, e)
         M = jnp.outer(m, m)
         Hm = jnp.where(M, H, 0.0) + jnp.diag(jnp.where(m, 0.0, 1.0))
-        J = jax.jacfwd(model, argnums=0)(theta, e)                # (n, 3p)
-        dg_dy = -J.T                                              # (3p, n), exact
-        dg_de = jax.jacfwd(lambda ee: jax.grad(objective, argnums=0)(theta, y, ee))(e)  # (3p,)
+        J = jax.jacfwd(model, argnums=0)(u, e)                     # (n, m)
+        WJ = J if Wmat is None else Wmat @ J
+        dg_dy = -(WJ.T @ (Wmat if Wmat is not None else jnp.eye(J.shape[0])))   # (m, n), exact
+        dg_de = jax.jacfwd(lambda ee: jax.grad(objective, argnums=0)(u, y, ee))(e)
         dth_dy = -jnp.linalg.solve(Hm, jnp.where(m[:, None], dg_dy, 0.0))
         dth_de = -jnp.linalg.solve(Hm, jnp.where(m, dg_de, 0.0))
-        dA_dth = jax.jacfwd(areas, argnums=0)(theta, e)           # (p, 3p)
-        dA_de_explicit = jax.jacfwd(areas, argnums=1)(theta, e)   # (p,)
+        dA_dth = jax.jacfwd(areas, argnums=0)(u, e)
+        dA_de_explicit = jax.jacfwd(areas, argnums=1)(u, e)
         return dA_dth @ dth_de + dA_de_explicit, dA_dth @ dth_dy, jnp.linalg.cond(Hm)
 
     batched = jax.jit(jax.vmap(one))
