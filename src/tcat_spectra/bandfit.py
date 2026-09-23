@@ -434,8 +434,11 @@ def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=No
 
     shape_k = (shape or DEFAULT_SHAPE).kind
     gas_k = None if gas is None else (gas.species, gas.n_T, gas.n_W, gas.T_fixed, gas.width_fixed)
-    key = (_digest(wavenumber), len(anchors_np), float(eta), _digest(basis), gas_k, _digest(sigma), float(rho),
-           tuple(sorted((int(k), float(v)) for k, v in (pins or {}).items())),
+    key = (_digest(wavenumber), len(anchors_np), float(eta), _digest(basis), gas_k, _digest(sigma),
+           None if rho is None else float(rho),
+           # A pin's VALUE is part of the graph (it is baked into `expand`), so it is in the
+           # key; a None value is a placeholder for a column held by an area pin.
+           tuple(sorted((int(k), None if v is None else float(v)) for k, v in (pins or {}).items())),
            tuple(sorted((int(k), float(v)) for k, v in (area_pins or {}).items())), shape_k)
     hit = _OBJECTIVE_CACHE.get(key)
     if hit is not None:
