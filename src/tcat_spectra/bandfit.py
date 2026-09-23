@@ -222,7 +222,7 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
     if norm <= 0:
         theta = np.concatenate([anchors, np.zeros(p), dist * 0.25])
         return FrameFit(theta, np.zeros(p), np.zeros_like(y), True, 0.0,
-                        np.zeros(3 * p, bool), 0)
+                        np.zeros(3 * p, bool), 0, u=theta.copy(), at_bound_full=np.zeros(3 * p, bool))
     ys = y / norm
     x0 = initial_theta(wavenumber, ys, anchors)
     c_lo, c_hi = (anchors - centre_drift * dist, anchors + centre_drift * dist) if centre_bounds is None \
@@ -255,8 +255,10 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
     areas = float(area_constant(eta)) * theta_out[p:2 * p] * theta_out[2 * p:]
     tol = 1e-6
     at_bound = (theta <= lo + tol) | (theta >= hi - tol)
+    # The packed vector is theta itself on this path (no gas, no joint baseline), so
+    # a consumer that reads `u` -- the sensitivity pass does -- sees the same thing.
     return FrameFit(theta_out, areas, resid, bool(res.success), float(res.get("nit", 0)),
-                    at_bound, int(res.get("nit", 0)), y_max=norm)
+                    at_bound, int(res.get("nit", 0)), y_max=norm, u=theta_out.copy(), at_bound_full=at_bound.copy())
 
 
 # ----------------------------------------------------------------- resolution

@@ -146,3 +146,16 @@ def test_a_pinned_column_is_held_and_removed_from_the_optimisation_and_the_profi
     # An area pin holds the area itself: the implied height times the refit width.
     held_a = fit_frames_trf(wn, y[None], np.array([2000.0, 2100.0]), sigma=sig, area_pins={0: 1.2})[0]
     assert abs(held_a.areas[0] - 1.2) < 1e-9 and held_a.at_bound_full[2]
+
+
+def test_the_slsqp_reference_fit_carries_its_packed_vector_like_the_trf_one():
+    """The sensitivity pass reads `u` off every fit; the walkthrough-verbatim solver
+    returned None there and the first notebook died on it (2026-09-23)."""
+    from tcat_spectra.bandfit import fit_frame_slsqp
+    from tcat_spectra.lineshape import profiles
+
+    wn = np.linspace(1900.0, 2200.0, 200)
+    y = np.asarray(profiles(wn, np.array([2000.0, 2100.0, 0.05, 0.03, 20.0, 25.0]), 0.5)).sum(axis=1)
+    f = fit_frame_slsqp(wn, y, np.array([2000.0, 2100.0]))
+    assert f.u is not None and f.u.shape == (6,) and f.at_bound_full.shape == (6,)
+    assert np.allclose(f.u, f.theta)
