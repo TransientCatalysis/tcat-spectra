@@ -76,3 +76,71 @@ def branch_maxima(species: str, T: float = 300.0, width: float = 4.0, n: int = 4
     prof = np.asarray(envelope(wn, species, T=T, width=width))
     left, right = wn < s["nu0"], wn > s["nu0"]
     return float(wn[left][np.argmax(prof[left])]), float(wn[right][np.argmax(prof[right])])
+
+
+def isolation(species: str, anchors, T: float = 400.0, width: float = 6.0) -> float:
+    """Distance in cm-1 from the species' nearer branch maximum to the closest
+    surface anchor: how resolved the envelope is from everything else fitted."""
+    anchors = np.asarray(anchors, float)
+    if anchors.size == 0:
+        return float("inf")
+    return float(min(np.min(np.abs(anchors - m)) for m in branch_maxima(species, T=T, width=width)))
+
+
+def fit_temperature(wavenumber, Y, species: str, *, window_cm1: float = 80.0, sigma=None, rho: float = 0.0,
+                    T_bounds=(250.0, 800.0), width_bounds=(2.0, 16.0), T0: float = 400.0, width0: float = 6.0):
+    """ONE rotational temperature for a whole dataset, from the envelope of one
+    resolved species jointly over frames.
+
+    The gas above the bed has one temperature for the run; estimating it per frame
+    lets a buried envelope drift to the bound (see GasTemplates). Here every frame
+    shares T and the line width, and carries its own amplitude and a linear local
+    baseline, over the window nu0 +/- window_cm1. Frames in which the species is
+    absent carry no information about T and do not disturb it. Returns
+    (T, sigma_T, width, chi2, n_obs): sigma_T is the linearised conditional sigma
+    from the whitened Jacobian, on the same footing as the band areas' sigma."""
+    from scipy.optimize import least_squares
+
+    from ._jax import jax, jnp
+
+    wn = np.asarray(wavenumber, float)
+    nu0 = SPECIES[species]["nu0"]
+    m = np.abs(wn - nu0) <= window_cm1
+    if m.sum() < 8:
+        raise ValueError(f"fewer than 8 wavenumbers within {window_cm1} cm-1 of {species}")
+    x = jnp.asarray(wn[m]); xc = x - nu0
+    Ym = np.asarray(Y, float)[:, m]
+    F = Ym.shape[0]
+    if sigma is not None:
+        from .bandfit import whitener
+        white = whitener(np.asarray(sigma, float)[m], rho)
+    else:
+        white = lambda r: r  # noqa: E731
+
+    def model(u):
+        T, w = u[0], u[1]
+        amps = u[2:2 + F]; a = u[2 + F:2 + 2 * F]; b = u[2 + 2 * F:2 + 3 * F]
+        env = envelope(x, species, T=T, width=w)
+        return amps[:, None] * env[None, :] + a[:, None] + b[:, None] * xc[None, :]
+
+    def resid(u):
+        return jax.vmap(white)(model(u) - jnp.asarray(Ym)).ravel()
+
+    jac = jax.jit(jax.jacfwd(resid)); resid_j = jax.jit(resid)
+    ymax = np.maximum(Ym.max(axis=1), 1e-12)
+    u0 = np.concatenate([[T0, width0], 0.5 * ymax, np.zeros(F), np.zeros(F)])
+    lo = np.concatenate([[T_bounds[0], width_bounds[0]], np.zeros(F), np.full(2 * F, -np.inf)])
+    hi = np.concatenate([[T_bounds[1], width_bounds[1]], ymax, np.full(2 * F, np.inf)])
+    res = least_squares(lambda u: np.asarray(resid_j(u)), u0, jac=lambda u: np.asarray(jac(u)), bounds=(lo, hi),
+                        method="trf", x_scale=np.concatenate([[100.0, 5.0], ymax, ymax, ymax / window_cm1]))
+    J = np.asarray(res.jac)
+    tol = 1e-6 * np.where(np.isfinite(hi - lo), hi - lo, 1.0)
+    free = ~((res.x <= lo + tol) | (res.x >= hi - tol))
+    sigma_T = float("nan")
+    if free[0]:
+        try:
+            cov = np.linalg.inv(J[:, free].T @ J[:, free])
+            sigma_T = float(np.sqrt(cov[0, 0]))
+        except np.linalg.LinAlgError:
+            pass
+    return float(res.x[0]), sigma_T, float(res.x[1]), float(np.sum(res.fun ** 2)), int(Ym.size)

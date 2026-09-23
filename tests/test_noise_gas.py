@@ -80,3 +80,42 @@ def test_the_export_noise_is_half_a_milliabsorbance_and_correlated_along_the_axi
     assert 250 <= nm.quiet_frames[1] <= 275
     assert 4e-4 < nm.mean_sigma < 7e-4
     assert 15 < nm.correlation_length < 40
+
+
+def test_a_dataset_level_temperature_is_recovered_from_synthetic_frames_and_held_in_the_band_fit():
+    """One T for the run, estimated jointly over frames from a resolved species, then
+    held: the packing shrinks by the temperature column and the recovered value is
+    the one the frames were made with."""
+    from tcat_spectra.gas import fit_temperature
+
+    rng = np.random.default_rng(5)
+    wn = np.linspace(2250.0, 2450.0, 160)
+    T_true, w_true = 420.0, 7.0
+    env = np.asarray(envelope(wn, "co2", T=T_true, width=w_true))
+    amps = np.linspace(0.0, 0.05, 12)
+    Y = amps[:, None] * env[None, :] + 1e-3 * np.linspace(0, 1, 12)[:, None] + 4e-4 * rng.standard_normal((12, len(wn)))
+    T, sigma_T, w, chi2, n = fit_temperature(wn, Y, "co2", sigma=np.full(len(wn), 4e-4), T0=350.0)
+    assert abs(T - T_true) < 3 * max(sigma_T, 1.0) and abs(T - T_true) < 25.0
+    assert 0.8 < chi2 / n < 1.3
+    held = GasTemplates(("co2",), T_fixed=T)
+    free = GasTemplates(("co2",))
+    assert held.n_params == 2 and free.n_params == 3 and held.n_T == 0
+    fits = fit_frames_trf(wn, Y[-1:], np.array([2400.0]), gas=held, sigma=np.full(len(wn), 4e-4))
+    f = fits[0]
+    assert len(f.u) == 3 + held.n_params
+    assert np.allclose(held.temperatures(f.gas), T)
+    assert abs(f.gas_areas[0] - amps[-1] * np.trapezoid(env, wn)) / (amps[-1] * np.trapezoid(env, wn)) < 0.1
+
+
+def test_the_shared_temperature_packs_one_column_and_an_inert_species_refuses_its_width():
+    g = GasTemplates(("co", "co2"))
+    assert g.n_T == 1 and g.n_params == 5
+    vec = np.array([0.0, 0.02, 400.0, 6.0, 8.0])
+    assert np.allclose(g.temperatures(vec), [400.0, 400.0]) and np.allclose(g.widths(vec), [6.0, 8.0])
+    from tcat_spectra.bandfit import FrameFit
+    f = FrameFit(theta=np.array([2000.0, 0.1, 10.0]), areas=np.array([1.0]), residual=np.zeros(4), converged=True,
+                 grad_norm=0.0, at_bound=np.zeros(3, bool), n_steps=1, y_max=0.1, gas=vec,
+                 u=np.concatenate([[2000.0, 0.1, 10.0], vec]), at_bound_full=np.zeros(8, bool), gas_templates=g)
+    refused = f.refused_columns_full()
+    assert refused[3 + 2 + 1] and not refused[3 + 2 + 2]     # CO's width refused, CO2's kept
+    assert not refused[3 + 2]                                 # the shared T stays: CO2 is live

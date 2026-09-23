@@ -85,17 +85,49 @@ def initial_theta(wavenumber, y, anchors, *, fwhm_start=0.25):
 @dataclass
 class GasTemplates:
     """Gas-phase species fitted as whole rovibrational envelopes: per species an
-    amplitude (>= 0), a temperature and a Gaussian width, packed AFTER the band
-    parameters as [amp_1..amp_g, T_1..T_g, w_1..w_g]."""
+    amplitude (>= 0) and a Gaussian width, and ONE rotational temperature shared by
+    every species by default, packed AFTER the band parameters as
+    [amp_1..amp_g, T (1, or T_1..T_g when not shared), w_1..w_g].
+
+    Why the temperature is shared: the species sit in one cell at one temperature.
+    Left free per species, a weak, overlapped envelope (CO under a surface band)
+    runs to the temperature ceiling and serves as a broad pedestal -- measured
+    2026-09-23 on the 2054 export: CO pinned at 800 K in most frames while the
+    isolated CO2 envelope read 387 K throughout. Tying them lets the resolved
+    species set the shape of the buried one."""
     species: tuple[str, ...]
     T_bounds: tuple[float, float] = (250.0, 800.0)
     width_bounds: tuple[float, float] = (2.0, 16.0)
     T0: float = 400.0
     width0: float = 6.0
+    shared_temperature: bool = True
+    T_fixed: float | None = None     # a dataset-level temperature (gas.fit_temperature); no T column is fitted
 
     @property
     def n(self) -> int:
         return len(self.species)
+
+    @property
+    def n_T(self) -> int:
+        if self.T_fixed is not None:
+            return 0
+        return 1 if self.shared_temperature else len(self.species)
+
+    @property
+    def n_params(self) -> int:
+        return 2 * len(self.species) + self.n_T
+
+    def temperatures(self, gas_vec):
+        """Per-species temperature from a packed gas vector (broadcasts the shared one)."""
+        g = self.n
+        if self.T_fixed is not None:
+            return np.full(g, float(self.T_fixed))
+        T = np.asarray(gas_vec)[g:g + self.n_T]
+        return np.repeat(T, g) if self.shared_temperature else T
+
+    def widths(self, gas_vec):
+        g = self.n
+        return np.asarray(gas_vec)[g + self.n_T:g + self.n_T + g]
 
 
 @dataclass
@@ -109,10 +141,34 @@ class FrameFit:
     n_steps: int
     baseline_coefficients: np.ndarray | None = None   # joint-spline only
     y_max: float = 1.0                                 # the frame's maximum: the scale of a height
-    gas: np.ndarray | None = None                      # (3g,) [amps, temperatures, widths] of the gas templates
+    gas: np.ndarray | None = None                      # (gas.n_params,) [amps, temperature(s), widths] of the gas templates
     gas_areas: np.ndarray | None = None                # (g,) amplitude x integral of the unit envelope
     area_sigma: np.ndarray | None = None               # (p,) linearised conditional sigma of each area (needs sigma)
     chi2: float | None = None                          # whitened residual sum of squares (needs sigma)
+    u: np.ndarray | None = None                        # the FULL packed optimum [theta, gas, baseline coefficients]
+    at_bound_full: np.ndarray | None = None            # (len(u),) bool
+    gas_templates: "GasTemplates | None" = None        # the packing `gas` follows
+
+    def refused_columns_full(self) -> np.ndarray:
+        """`refused_columns()` extended over the full packed vector: gas and baseline
+        columns are refused only when on a bound."""
+        if self.u is None:
+            return self.refused_columns()
+        out = self.at_bound_full.copy()
+        p = self.n_bands
+        out[: 3 * p] |= self.refused_columns()
+        if self.gas is not None and self.gas.size and self.gas_templates is not None:
+            gt = self.gas_templates
+            g = gt.n
+            inert = self.gas[:g] <= 1e-6 * self.y_max          # amplitude switched off
+            for i in np.flatnonzero(inert):                    # its width moves nothing ...
+                out[3 * p + g + gt.n_T + i] = True
+            if gt.n_T == g:                                     # ... nor its own temperature
+                for i in np.flatnonzero(inert):
+                    out[3 * p + g + i] = True
+            elif gt.n_T == 1 and bool(np.all(inert)):           # a shared T with every amplitude off
+                out[3 * p + g] = True
+        return out
 
     @property
     def n_bands(self) -> int:
@@ -234,7 +290,7 @@ def resolution_scores(wavenumber, theta, eta=0.5) -> np.ndarray:
 # ------------------------------------------------------------ TRF (scipy + AD)
 
 def _model_from_u(wavenumber, u, p, eta, basis_j=None, gas=None, n_b=0):
-    """The full model of one frame from the packed vector u = [theta (3p), gas (3g), baseline coeffs (n_b)]."""
+    """The full model of one frame from the packed vector u = [theta (3p), gas (gas.n_params), baseline coeffs (n_b)]."""
     from ._jax import jnp
     from .gas import envelope
     from .lineshape import profiles
@@ -243,11 +299,12 @@ def _model_from_u(wavenumber, u, p, eta, basis_j=None, gas=None, n_b=0):
     total = profiles(wavenumber, theta, eta).sum(axis=1)
     off = 3 * p
     if gas is not None and gas.n:
-        g = gas.n
-        amps, temps, widths = u[off:off + g], u[off + g:off + 2 * g], u[off + 2 * g:off + 3 * g]
+        g, nT = gas.n, gas.n_T
+        amps, temps, widths = u[off:off + g], u[off + g:off + g + nT], u[off + g + nT:off + 2 * g + nT]
         for i, s in enumerate(gas.species):
-            total = total + amps[i] * envelope(wavenumber, s, T=temps[i], width=widths[i])
-        off += 3 * g
+            T_i = gas.T_fixed if nT == 0 else temps[0 if nT == 1 else i]
+            total = total + amps[i] * envelope(wavenumber, s, T=T_i, width=widths[i])
+        off += gas.n_params
     if basis_j is not None and n_b:
         total = total + basis_j @ u[off:off + n_b]
     return total
@@ -343,7 +400,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     if centre_drift >= 0.5:
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap")
 
-    n_g = 0 if gas is None else 3 * gas.n
+    n_g = 0 if gas is None else gas.n_params
     residual, jacobian = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho)
     ac = float(area_constant(eta))
     c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
@@ -352,12 +409,15 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
     if np.any(c_hi[:-1] >= c_lo[1:]):
         raise ValueError("adjacent centre boxes overlap; the ordering the solver relies on is not guaranteed")
-    gas_integrals = None
     if n_g:
         from .gas import envelope
-        gas_integrals = [float(np.trapezoid(np.asarray(envelope(np.sort(np.asarray(wavenumber)), s, T=gas.T0, width=gas.width0)),
-                                             np.sort(np.asarray(wavenumber)))) if hasattr(np, "trapezoid") else 1.0
-                         for s in gas.species]
+        wn_sorted = np.sort(np.asarray(wavenumber))
+        trap = getattr(np, "trapezoid", None) or np.trapz
+
+        def gas_integral(s, T, w):
+            # Integrated absorbance of the envelope at the FITTED temperature and width:
+            # a column density to first order, which a unit-maximum amplitude is not.
+            return float(trap(np.asarray(envelope(wn_sorted, s, T=T, width=w)), wn_sorted))
     out = []
     for i in range(Y.shape[0]):
         y = Y[i]
@@ -365,9 +425,9 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         lo = np.concatenate([c_lo, np.zeros(p), w_lo])
         hi = np.concatenate([c_hi, np.full(p, y_max), w_hi])
         if n_g:
-            g_ = gas.n
-            lo = np.concatenate([lo, np.zeros(g_), np.full(g_, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
-            hi = np.concatenate([hi, np.full(g_, y_max), np.full(g_, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
+            g_, nT = gas.n, gas.n_T
+            lo = np.concatenate([lo, np.zeros(g_), np.full(nT, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
+            hi = np.concatenate([hi, np.full(g_, y_max), np.full(nT, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
         lo = np.concatenate([lo, np.full(n_b, -np.inf)]); hi = np.concatenate([hi, np.full(n_b, np.inf)])
         if warm_start == "previous" and out:
             prev = out[-1]
@@ -377,7 +437,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             theta0 = initial_theta(wavenumber, y, anchors_np)
             if n_g:
                 g_ = gas.n
-                theta0 = np.concatenate([theta0, np.full(g_, 0.1 * y_max), np.full(g_, gas.T0), np.full(g_, gas.width0)])
+                theta0 = np.concatenate([theta0, np.full(g_, 0.1 * y_max), np.full(gas.n_T, gas.T0), np.full(g_, gas.width0)])
             theta0 = np.concatenate([theta0, np.zeros(n_b)])
         nb0 = len(theta0) - n_b
         theta0[:nb0] = np.clip(theta0[:nb0], lo[:nb0] + 1e-9 * (hi[:nb0] - lo[:nb0]), hi[:nb0] - 1e-9 * (hi[:nb0] - lo[:nb0]))
@@ -385,7 +445,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         # scales two orders apart; TRF's scaling makes the trust region round.
         x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0)])
         if n_g:
-            x_scale = np.concatenate([x_scale, np.full(gas.n, y_max), np.full(gas.n, 100.0), np.full(gas.n, 5.0)])
+            x_scale = np.concatenate([x_scale, np.full(gas.n, y_max), np.full(gas.n_T, 100.0), np.full(gas.n, 5.0)])
         x_scale = np.concatenate([x_scale, np.full(n_b, y_max)])
         res = least_squares(lambda u: np.asarray(residual(u, y)), theta0,
                             jac=lambda u: np.asarray(jacobian(u, y)), bounds=(lo, hi),
@@ -422,9 +482,13 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             area_sigma = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", dA, cov, dA), 0.0))
             chi2 = float(np.sum(res.fun ** 2))
         gas_vec = u[3 * p:3 * p + n_g].copy() if n_g else None
-        gas_areas = (gas_vec[: gas.n] * np.asarray(gas_integrals)) if n_g else None
+        gas_areas = None
+        if n_g:
+            Ts, ws = gas.temperatures(gas_vec), gas.widths(gas_vec)
+            gas_areas = np.array([gas_vec[i] * gas_integral(s, Ts[i], ws[i]) for i, s in enumerate(gas.species)])
         out.append(FrameFit(u[: 3 * p].copy(), areas, np.asarray(res.fun), bool(res.success),
                             gnorm, (at_lo | at_hi)[: 3 * p], int(res.nfev),
                             baseline_coefficients=(u[3 * p + n_g:].copy() if n_b else None), y_max=y_max,
-                            gas=gas_vec, gas_areas=gas_areas, area_sigma=area_sigma, chi2=chi2))
+                            gas=gas_vec, gas_areas=gas_areas, area_sigma=area_sigma, chi2=chi2,
+                            u=u.copy(), at_bound_full=(at_lo | at_hi), gas_templates=gas))
     return out
