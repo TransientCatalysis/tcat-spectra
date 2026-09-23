@@ -83,6 +83,22 @@ def initial_theta(wavenumber, y, anchors, *, fwhm_start=0.25):
 # ------------------------------------------------------------------ results
 
 @dataclass
+class GasTemplates:
+    """Gas-phase species fitted as whole rovibrational envelopes: per species an
+    amplitude (>= 0), a temperature and a Gaussian width, packed AFTER the band
+    parameters as [amp_1..amp_g, T_1..T_g, w_1..w_g]."""
+    species: tuple[str, ...]
+    T_bounds: tuple[float, float] = (250.0, 800.0)
+    width_bounds: tuple[float, float] = (2.0, 16.0)
+    T0: float = 400.0
+    width0: float = 6.0
+
+    @property
+    def n(self) -> int:
+        return len(self.species)
+
+
+@dataclass
 class FrameFit:
     theta: np.ndarray            # (3p,) original units
     areas: np.ndarray            # (p,)
@@ -93,6 +109,10 @@ class FrameFit:
     n_steps: int
     baseline_coefficients: np.ndarray | None = None   # joint-spline only
     y_max: float = 1.0                                 # the frame's maximum: the scale of a height
+    gas: np.ndarray | None = None                      # (3g,) [amps, temperatures, widths] of the gas templates
+    gas_areas: np.ndarray | None = None                # (g,) amplitude x integral of the unit envelope
+    area_sigma: np.ndarray | None = None               # (p,) linearised conditional sigma of each area (needs sigma)
+    chi2: float | None = None                          # whitened residual sum of squares (needs sigma)
 
     @property
     def n_bands(self) -> int:
@@ -140,6 +160,8 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
     anchors = np.asarray(anchors, dtype=float)
     p = len(anchors)
     dist = nearest_distances(anchors)
+    if p == 1:
+        dist = np.array([50.0])
     norm = float(y.max())
     if norm <= 0:
         theta = np.concatenate([anchors, np.zeros(p), dist * 0.25])
@@ -211,28 +233,64 @@ def resolution_scores(wavenumber, theta, eta=0.5) -> np.ndarray:
 
 # ------------------------------------------------------------ TRF (scipy + AD)
 
-def _objective_parts(wavenumber, anchors_np, eta, basis=None):
-    """JIT-compiled residual and Jacobian in THETA space for one frame."""
-    from ._jax import jax, jnp
+def _model_from_u(wavenumber, u, p, eta, basis_j=None, gas=None, n_b=0):
+    """The full model of one frame from the packed vector u = [theta (3p), gas (3g), baseline coeffs (n_b)]."""
+    from ._jax import jnp
+    from .gas import envelope
     from .lineshape import profiles
+
+    theta = u[: 3 * p]
+    total = profiles(wavenumber, theta, eta).sum(axis=1)
+    off = 3 * p
+    if gas is not None and gas.n:
+        g = gas.n
+        amps, temps, widths = u[off:off + g], u[off + g:off + 2 * g], u[off + 2 * g:off + 3 * g]
+        for i, s in enumerate(gas.species):
+            total = total + amps[i] * envelope(wavenumber, s, T=temps[i], width=widths[i])
+        off += 3 * g
+    if basis_j is not None and n_b:
+        total = total + basis_j @ u[off:off + n_b]
+    return total
+
+
+def whitener(sigma, rho):
+    """AR(1) whitening along the wavenumber axis: r~_i = (r_i - rho r_{i-1}) / (sigma_i sqrt(1 - rho^2)),
+    r~_0 = r_0 / sigma_0. With the noise model's correlation length L, rho = exp(-1/L).
+    Exact for AR(1) noise, so the weighted sum of squares is a chi-square and the
+    linearised covariance needs no effective-n fudge."""
+    from ._jax import jnp
+
+    sigma = jnp.asarray(sigma)
+    s = jnp.sqrt(1.0 - rho ** 2)
+
+    def apply(r):
+        head = r[:1] / sigma[:1]
+        tail = (r[1:] - rho * r[:-1]) / (sigma[1:] * s)
+        return jnp.concatenate([head, tail])
+
+    return apply
+
+
+def _objective_parts(wavenumber, anchors_np, eta, basis=None, gas=None, sigma=None, rho=0.0):
+    """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when sigma is given."""
+    from ._jax import jax, jnp
 
     wavenumber = jnp.asarray(wavenumber, dtype=jnp.float64)
     basis_j = None if basis is None else jnp.asarray(basis, dtype=jnp.float64)
+    n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
     p = len(anchors_np)
+    white = whitener(sigma, float(rho)) if sigma is not None else (lambda r: r)
 
     def residual(u, y):
-        theta, coeffs = u[: 3 * p], u[3 * p:]
-        total = profiles(wavenumber, theta, eta).sum(axis=1)
-        if basis_j is not None:
-            total = total + basis_j @ coeffs
-        return total - y
+        return white(_model_from_u(wavenumber, u, p, eta, basis_j, gas, n_b) - y)
 
     return jax.jit(residual), jax.jit(jax.jacfwd(residual))
 
 
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
-                   fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None,
-                   warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10, max_nfev=400) -> list[FrameFit]:
+                   fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None,
+                   sigma=None, rho=0.0, warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10,
+                   max_nfev=400) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
@@ -249,6 +307,12 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     ``centre_bounds`` / ``fwhm_bounds`` ``(p, 2)`` override the multiplier rule
     with explicit boxes -- what a band model-spec carries. Heights are always
     bounded by the FRAME's maximum, which a spec cannot know.
+
+    ``gas``: a ``GasTemplates`` adds whole rovibrational envelopes (one amplitude,
+    temperature and width each) after the bands. ``sigma`` ``(n,)`` with ``rho``
+    whitens the residual (AR(1) along wavenumber) so the returned ``chi2`` is a
+    chi-square and ``area_sigma`` is the linearised conditional standard error
+    of each area from the whitened Jacobian.
 
     ``warm_start``: ``none`` starts every frame from the anchors (frames are
     independent, order does not matter); ``previous`` starts frame i from frame
@@ -274,10 +338,13 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     p = len(anchors_np)
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
     d = nearest_distances(anchors_np)
+    if p == 1:
+        d = np.array([50.0])      # a lone band has no neighbour; a 50 cm-1 spacing is the box it gets
     if centre_drift >= 0.5:
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap")
 
-    residual, jacobian = _objective_parts(wavenumber, anchors_np, eta, basis)
+    n_g = 0 if gas is None else 3 * gas.n
+    residual, jacobian = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho)
     ac = float(area_constant(eta))
     c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
@@ -285,22 +352,41 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
     if np.any(c_hi[:-1] >= c_lo[1:]):
         raise ValueError("adjacent centre boxes overlap; the ordering the solver relies on is not guaranteed")
+    gas_integrals = None
+    if n_g:
+        from .gas import envelope
+        gas_integrals = [float(np.trapezoid(np.asarray(envelope(np.sort(np.asarray(wavenumber)), s, T=gas.T0, width=gas.width0)),
+                                             np.sort(np.asarray(wavenumber)))) if hasattr(np, "trapezoid") else 1.0
+                         for s in gas.species]
     out = []
     for i in range(Y.shape[0]):
         y = Y[i]
         y_max = float(max(y.max(), 1e-12))
-        lo = np.concatenate([c_lo, np.zeros(p), w_lo, np.full(n_b, -np.inf)])
-        hi = np.concatenate([c_hi, np.full(p, y_max), w_hi, np.full(n_b, np.inf)])
+        lo = np.concatenate([c_lo, np.zeros(p), w_lo])
+        hi = np.concatenate([c_hi, np.full(p, y_max), w_hi])
+        if n_g:
+            g_ = gas.n
+            lo = np.concatenate([lo, np.zeros(g_), np.full(g_, gas.T_bounds[0]), np.full(g_, gas.width_bounds[0])])
+            hi = np.concatenate([hi, np.full(g_, y_max), np.full(g_, gas.T_bounds[1]), np.full(g_, gas.width_bounds[1])])
+        lo = np.concatenate([lo, np.full(n_b, -np.inf)]); hi = np.concatenate([hi, np.full(n_b, np.inf)])
         if warm_start == "previous" and out:
-            theta0 = np.concatenate([out[-1].theta, out[-1].baseline_coefficients if n_b else np.zeros(0)])
+            prev = out[-1]
+            theta0 = np.concatenate([prev.theta, prev.gas if n_g else np.zeros(0),
+                                     prev.baseline_coefficients if n_b else np.zeros(0)])
         else:
-            theta0 = np.concatenate([initial_theta(wavenumber, y, anchors_np), np.zeros(n_b)])
-        theta0[: 3 * p] = np.clip(theta0[: 3 * p], lo[: 3 * p] + 1e-9 * (hi[: 3 * p] - lo[: 3 * p]),
-                                  hi[: 3 * p] - 1e-9 * (hi[: 3 * p] - lo[: 3 * p]))
+            theta0 = initial_theta(wavenumber, y, anchors_np)
+            if n_g:
+                g_ = gas.n
+                theta0 = np.concatenate([theta0, np.full(g_, 0.1 * y_max), np.full(g_, gas.T0), np.full(g_, gas.width0)])
+            theta0 = np.concatenate([theta0, np.zeros(n_b)])
+        nb0 = len(theta0) - n_b
+        theta0[:nb0] = np.clip(theta0[:nb0], lo[:nb0] + 1e-9 * (hi[:nb0] - lo[:nb0]), hi[:nb0] - 1e-9 * (hi[:nb0] - lo[:nb0]))
         # x_scale: centres in cm-1, heights in absorbance, widths in cm-1 -- three
         # scales two orders apart; TRF's scaling makes the trust region round.
-        x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0),
-                                  np.full(n_b, y_max)])
+        x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0)])
+        if n_g:
+            x_scale = np.concatenate([x_scale, np.full(gas.n, y_max), np.full(gas.n, 100.0), np.full(gas.n, 5.0)])
+        x_scale = np.concatenate([x_scale, np.full(n_b, y_max)])
         res = least_squares(lambda u: np.asarray(residual(u, y)), theta0,
                             jac=lambda u: np.asarray(jacobian(u, y)), bounds=(lo, hi),
                             method="trf", x_scale=x_scale, ftol=ftol, xtol=xtol, gtol=gtol,
@@ -317,7 +403,28 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         gnorm = float(np.linalg.norm(proj))
         h = u[p:2 * p]
         w = u[2 * p:3 * p]
-        out.append(FrameFit(u[: 3 * p].copy(), ac * h * w, np.asarray(res.fun), bool(res.success),
+        areas = ac * h * w
+        area_sigma = chi2 = None
+        if sigma is not None:
+            # Linearised conditional covariance on the FREE columns of the whitened
+            # Jacobian; a refused column (on a bound) contributes no variance.
+            free = ~(at_lo | at_hi)
+            J = np.asarray(res.jac)[:, free]
+            cov = np.zeros((len(u), len(u)))
+            try:
+                cov_f = np.linalg.inv(J.T @ J)
+                cov[np.ix_(free, free)] = cov_f
+            except np.linalg.LinAlgError:
+                cov[:] = np.nan
+            dA = np.zeros((p, len(u)))
+            dA[np.arange(p), p + np.arange(p)] = ac * w
+            dA[np.arange(p), 2 * p + np.arange(p)] = ac * h
+            area_sigma = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", dA, cov, dA), 0.0))
+            chi2 = float(np.sum(res.fun ** 2))
+        gas_vec = u[3 * p:3 * p + n_g].copy() if n_g else None
+        gas_areas = (gas_vec[: gas.n] * np.asarray(gas_integrals)) if n_g else None
+        out.append(FrameFit(u[: 3 * p].copy(), areas, np.asarray(res.fun), bool(res.success),
                             gnorm, (at_lo | at_hi)[: 3 * p], int(res.nfev),
-                            baseline_coefficients=(u[3 * p:].copy() if n_b else None), y_max=y_max))
+                            baseline_coefficients=(u[3 * p + n_g:].copy() if n_b else None), y_max=y_max,
+                            gas=gas_vec, gas_areas=gas_areas, area_sigma=area_sigma, chi2=chi2))
     return out

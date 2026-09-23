@@ -147,3 +147,70 @@ def nearest_distances(positions: np.ndarray) -> np.ndarray:
     if n > 2:
         out[1:-1] = np.minimum(gaps[:-1], gaps[1:])
     return out
+
+
+# ------------------------------------------------- maximum autocorrelation factors
+
+def maf(matrix: np.ndarray, n_components: int | None = None, n_pcs: int = 20) -> Decomposition:
+    """Maximum autocorrelation factors (Switzer & Green 1984; Larsen, J. Chemom. 2002,
+    10.1002/cem.743): the linear combinations of the wavenumber channels whose time
+    courses are MOST autocorrelated, ordered by autocorrelation instead of variance.
+
+    Solves the generalised eigenproblem  Sigma_D v = lambda Sigma v  with Sigma the
+    covariance of the centred frames and Sigma_D the covariance of their lag-1
+    differences; the lag-1 autocorrelation of factor v is 1 - lambda/2, so the
+    smallest lambda is the smoothest factor. This is the exact solution of the
+    criterion the PCA-then-reweight saliency approximates, and the literature-native
+    form of "chemistry is smooth in time, noise is not".
+
+    Returned in the `Decomposition` shape: `scores` (frames x k) are the factor time
+    courses, `loadings` (wn x k) the factor directions (unit norm, so |loading| is a
+    spectrum-like shape), and `evr` holds the factor AUTOCORRELATIONS, not variance
+    ratios -- the field is reused so the saliency code path is shared, and the
+    caller must not read it as variance.
+    """
+    X = np.asarray(matrix, dtype=np.float64)
+    Xc = X - X.mean(axis=0, keepdims=True)
+    n_t, n_w = Xc.shape
+    # Work in the leading PCA subspace (`n_pcs` components), then solve the small
+    # generalised problem there. Restricting the search space is not a shortcut: in
+    # the full wavenumber space the maximisation finds chance autocorrelations of
+    # pure noise (measured: rho 0.57 for white noise in 120 dimensions over 600
+    # frames), and Sigma is singular there anyway.
+    U, s, Vt = np.linalg.svd(Xc, full_matrices=False)
+    keep = (s > s[0] * 1e-8)
+    keep[n_pcs:] = False
+    U, s, Vt = U[:, keep], s[keep], Vt[keep]
+    T = U * s                                  # scores in the PCA basis (frames x r)
+    Sigma = np.cov(T, rowvar=False)
+    D = np.diff(T, axis=0)
+    Sigma_D = np.cov(D, rowvar=False)
+    from scipy.linalg import eigh
+
+    lam, W = eigh(Sigma_D, Sigma)               # ascending lambda = descending autocorrelation
+    rho = 1.0 - lam / 2.0
+    k = len(lam) if n_components is None else min(n_components, len(lam))
+    W = W[:, :k]
+    scores = T @ W                               # (frames x k)
+    loadings = (Vt.T @ W)                        # (wn x k)
+    norms = np.linalg.norm(loadings, axis=0)
+    loadings = loadings / norms
+    scores = scores * norms
+    return Decomposition(scores=scores, loadings=loadings, evr=rho[:k].copy())
+
+
+def saliency_maf(matrix: np.ndarray, *, n_components: int = 5, r_threshold: float = 0.1,
+                 r_power: float = 2.0) -> Saliency:
+    """S(nu) = sum_k var_k * rho_k^power |V_k(nu)| over the `n_components` most
+    autocorrelated factors with rho_k > r_threshold, var_k their share of the
+    retained variance -- the MAF twin of `saliency`."""
+    dec = maf(matrix, n_components)
+    var = dec.scores.var(axis=0)
+    var = var / var.sum()
+    r = dec.evr
+    weights = var * np.abs(r) ** r_power
+    kept = np.abs(r) > r_threshold
+    S = np.zeros(dec.loadings.shape[0])
+    for k in np.flatnonzero(kept):
+        S += weights[k] * np.abs(dec.loadings[:, k])
+    return Saliency(values=S, weights=weights, r=r, kept=kept, decomposition=dec)

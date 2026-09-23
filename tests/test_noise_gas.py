@@ -1,0 +1,82 @@
+import numpy as np
+import pytest
+
+from tcat_spectra.bandfit import GasTemplates, fit_frames_trf, whitener
+from tcat_spectra.gas import branch_maxima, envelope, line_list
+from tcat_spectra.noise import effective_n, estimate, quiet_frames
+
+from conftest import skip_without_data
+
+
+def test_replicate_frames_give_the_noise_and_drift_does_not_inflate_it():
+    rng = np.random.default_rng(0)
+    n_t, n_w = 200, 100
+    drift = np.linspace(0, 0.05, n_t)[:, None] * np.ones((1, n_w))     # slow baseline drift
+    noise = 1e-3 * rng.standard_normal((n_t, n_w))
+    A = 0.1 + drift + noise
+    nm = estimate(A, frames=(0, n_t), quantisation_step=0.0, intensity_scale=1.0)
+    assert abs(nm.sigma.mean() - 1e-3) / 1e-3 < 0.05       # the drift (0.05 over the window) did not enter
+    assert nm.correlation_length < 1.0                      # white along the axis
+
+
+def test_the_quiet_window_stops_at_the_first_change():
+    rng = np.random.default_rng(1)
+    A = 1e-4 * rng.standard_normal((300, 50))
+    A[120:, 20:30] += np.linspace(0, 0.2, 180)[:, None]
+    lo, hi = quiet_frames(A)
+    assert lo == 0 and 110 <= hi <= 140
+
+
+def test_effective_n_shrinks_with_correlation_length():
+    assert effective_n(778, 0.0) == 778
+    assert 10 < effective_n(778, 25.0) < 20
+
+
+def test_the_whitener_turns_ar1_noise_into_unit_white_noise():
+    rng = np.random.default_rng(2)
+    rho, n = 0.9, 20000
+    e = np.empty(n); e[0] = rng.standard_normal()
+    for i in range(1, n):
+        e[i] = rho * e[i - 1] + np.sqrt(1 - rho ** 2) * rng.standard_normal()
+    sigma = 2.0 * np.ones(n)
+    w = np.asarray(whitener(sigma, rho)(2.0 * e))
+    assert abs(w.std() - 1.0) < 0.03
+    assert abs(np.corrcoef(w[1:], w[:-1])[0, 1]) < 0.03
+
+
+def test_gas_envelopes_have_their_branch_maxima_where_the_spectroscopy_says():
+    p, r = branch_maxima("co", T=300.0)
+    assert 2110 < p < 2120 and 2168 < r < 2180          # CO fundamental, 2143 centre
+    p2, r2 = branch_maxima("co2", T=300.0)
+    assert 2330 < p2 < 2340 and 2358 < r2 < 2366        # CO2 nu3, 2349 centre
+    pos, inten = line_list("co2")
+    assert np.all(inten >= 0) and inten.max() == 1.0
+
+
+def test_the_envelope_is_differentiable_in_temperature_and_width():
+    from tcat_spectra._jax import jax, jnp
+
+    wn = jnp.linspace(2100.0, 2200.0, 200)
+    g = jax.grad(lambda T: jnp.sum(envelope(wn, "co", T=T, width=5.0)))(400.0)
+    assert np.isfinite(float(g)) and float(g) != 0.0
+
+
+def test_a_synthetic_frame_with_a_gas_envelope_is_recovered_by_a_template_not_two_bands():
+    from tcat_spectra._jax import jnp
+
+    wn = np.linspace(2500, 1500, 778)
+    truth = 0.02 * np.asarray(envelope(jnp.asarray(wn), "co", T=450.0, width=6.0))
+    fit = fit_frames_trf(wn, truth[None], np.array([1900.0]), gas=GasTemplates(("co",)))[0]
+    amp, T, w = fit.gas
+    assert abs(amp - 0.02) < 1e-3 and abs(T - 450.0) < 30 and abs(w - 6.0) < 0.5
+    assert fit.gas_areas is not None and fit.gas_areas[0] > 0
+
+
+@skip_without_data
+@pytest.mark.needs_data
+def test_the_export_noise_is_half_a_milliabsorbance_and_correlated_along_the_axis(export):
+    A = -np.log10(export.intensity / export.reference)
+    nm = estimate(A, quantisation_step=export.quantisation_step, intensity_scale=float(np.median(export.intensity)))
+    assert 250 <= nm.quiet_frames[1] <= 275
+    assert 4e-4 < nm.mean_sigma < 7e-4
+    assert 15 < nm.correlation_length < 40
