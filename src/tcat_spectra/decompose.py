@@ -6,8 +6,8 @@ The band-discovery stage of Gunnar Sly's walkthrough, one function per idea:
                             matrix. A centred SVD with ``svd_solver='full'`` is
                             exactly what scikit-learn's PCA computes, so no
                             dependency on it; verified to reproduce the
-                            walkthrough's five components and their variance
-                            ratios on the PSU export.
+                            walkthrough's components and their variance
+                            ratios on its own measured export.
 2. ``lag_autocorrelation`` -- the chemistry-vs-noise discriminator: a chemical
                             score trace is smooth (r ~ 1 at small lags), white
                             detector noise is not (r ~ 0 at any lag >= 1).

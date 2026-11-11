@@ -92,9 +92,9 @@ class GasTemplates:
     Why the temperature is shared: the species sit in one cell at one temperature.
     Left free per species, a weak, overlapped envelope (CO under a surface band)
     runs to the temperature ceiling and serves as a broad pedestal -- measured
-    2026-09-23 on the 2054 export: CO pinned at 800 K in most frames while the
-    isolated CO2 envelope read 387 K throughout. Tying them lets the resolved
-    species set the shape of the buried one."""
+    on a CO/O2 dosing run: CO sat on the ceiling in most frames while the
+    isolated CO2 envelope read a steady, physical temperature. Tying them lets the
+    resolved species set the shape of the buried one."""
     species: tuple[str, ...]
     T_bounds: tuple[float, float] = (250.0, 800.0)
     width_bounds: tuple[float, float] = (2.0, 16.0)
@@ -106,8 +106,8 @@ class GasTemplates:
     # broadening that is small beside it at these resolutions, so it too is one
     # number for the spectrometer, shared by every species and held for the run once
     # a resolved species has measured it. Left per species and per frame it followed
-    # whatever the template could not fit (measured: CO at 5 cm-1 with resolved
-    # rotational structure the instrument cannot have shown).
+    # whatever the template could not fit (measured: a CO width narrow enough to show
+    # rotational structure the instrument cannot have resolved).
     shared_width: bool = True
     width_fixed: float | None = None
 
@@ -507,8 +507,9 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     Why not the sigmoid-in-z Levenberg-Marquardt this module first tried: a
     parameter on its bound saturates the sigmoid, its column of the Jacobian
     vanishes, and the step in z wanders with no effect on the residual -- the
-    termination test never fires (measured 2026-09-22: 400/400 steps on every
-    frame, 252 of 1999 flagged converged, while the gradient was already 1e-13).
+    termination test never fires (measured: the full step budget spent on every
+    frame and only a small minority flagged converged, while the gradient had
+    already vanished).
     TRF treats the box natively and stops. The optimum is a point in theta
     space, and its derivatives with respect to the assumptions come from the
     implicit function theorem on the FREE set (``sensitivity``), which does
@@ -541,8 +542,8 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     # Frames are independent unless warm_start chains them, so the loop splits across
     # processes with IDENTICAL results: same solver, same start, same box per frame,
     # only the order of work changes. The vmapped Levenberg-Marquardt below was the
-    # other route and measured no faster (its path differs from TRF's on ~20 % of
-    # frames, landing on other local optima); this one keeps the optimum and the id.
+    # other route and measured no faster (its path differs from TRF's on a sizeable
+    # minority of frames, landing on other local optima); this one keeps the optimum and the id.
     # workers: None -> TCAT_WORKERS or half the cores; 0/1 -> in-process.
     n_frames = int(np.atleast_2d(np.asarray(Y)).shape[0])
     if workers is None:
@@ -733,8 +734,8 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
     """Every frame at once: a projected Levenberg-Marquardt in the fitter's scaled
     variables, vmapped over frames. Solver name ``lm-jax-batched``.
 
-    The per-frame TRF loop spends its time in Python and scipy around a 778 x 20
-    problem (measured: ~30 ms a frame, 60 s of a 100 s band fit for 1999 frames);
+    The per-frame TRF loop spends its time in Python and scipy around a small
+    dense problem (measured: more than half of a band fit's wall time);
     the frames are independent and identical in shape, so one compiled kernel over
     a chunk of them is the natural form. The step is Levenberg-Marquardt on the
     free variables with the box handled by projection: a variable on a bound whose
@@ -745,11 +746,11 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
     same scaling, same result assembly as ``fit_frames_trf``; the two are different
     computations by construction.
 
-    MEASURED 2026-09-23 on the 2054 export (1999 frames, 5 bands + 2 templates):
-    not faster than the TRF loop once its termination rule was made sound (50 s vs
-    48 s fixed eta; 95 s vs 109 s split), and it lands on a different local optimum
-    on about 20 % of frames (chi-square ratios 0.83-1.25 against TRF) -- the
-    per-frame problem is multimodal and the two paths diverge. Kept, tested on a
+    MEASURED on a full transient run (bands plus gas templates): not faster than
+    the TRF loop once its termination rule was made sound, and it lands on a
+    different local optimum on a sizeable minority of frames (chi-square both
+    above and below TRF's) -- the per-frame problem is multimodal and the two
+    paths diverge. Kept, tested on a
     synthetic spectrum, and NOT exposed as a tool solver; the speed-up that keeps
     the optimum is the process pool in ``fit_frames_trf``.
     """
@@ -817,8 +818,8 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
             gproj = jnp.where(frozen, 0.0, g)
             # A small gain means convergence only when the step was a near-Gauss-Newton
             # one (small damping) -- a heavily damped step gains little because it is
-            # short, not because the optimum is near. Measured on the export before this
-            # rule: 22 % of frames stopped with chi-square up to 25 % above TRF's.
+            # short, not because the optimum is near. Measured before this rule: a
+            # sizeable minority of frames stopped with chi-square well above TRF's.
             step_scaled = jnp.linalg.norm(jnp.where(frozen, 0.0, dz))
             small_gain = accept & (mu <= 1e-2) & ((c - c_try) <= ftol * jnp.maximum(c, 1e-300))
             small_step = accept & (mu <= 1e-2) & (step_scaled <= xtol * (jnp.linalg.norm(u / xs) + xtol))

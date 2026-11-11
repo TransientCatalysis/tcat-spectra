@@ -17,7 +17,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 # Every tool call is its own process, and each one recompiled the residual, the
-# Jacobian and the IFT graphs (measured 2026-09-23: 10-20 s of every 100-180 s band
+# Jacobian and the IFT graphs (measured: a noticeable fraction of every band
 # fit). A persistent on-disk cache keyed by JAX on the computation makes the second
 # process pay nothing. Results are unaffected: a cache hit is the same executable.
 # TCAT_JAX_CACHE overrides the location; an empty value disables it.

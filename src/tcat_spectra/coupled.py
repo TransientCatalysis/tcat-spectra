@@ -110,7 +110,7 @@ def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, cen
         return 0.5 * float(R @ R) + 0.5 * float(np.sum((P @ Uflat) ** 2)), float(R @ R)
 
     # ---- projected Gauss-Newton with a banded Cholesky solve. The generic TRF + LSMR
-    # route measured 566 s for 60 iterations on 1999 frames and stopped unconverged; the
+    # route measured minutes on a full transient run and stopped unconverged; the
     # normal equations of this problem are block-tridiagonal in frames and solve in
     # milliseconds, so each iteration costs one pass of per-frame Jacobians.
     Uflat = U0.copy()

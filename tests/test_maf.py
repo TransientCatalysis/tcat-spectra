@@ -21,9 +21,10 @@ def test_maf_orders_a_smooth_source_first_even_when_noise_carries_more_variance(
 @skip_without_data
 @pytest.mark.needs_data
 def test_on_the_export_maf_ranks_baseline_drift_first_which_is_why_it_is_not_the_default(corrected, export):
-    """Measured 2026-09-22: the most autocorrelated factors of the 2054 export are
-    near-zero-variance drifts (rho > 0.99 with < 1 % of the retained variance), and
-    the saliency built on them picks ~18 anchors against PCA-saliency's 7. Pure
+    """Measured: the most autocorrelated factors of the measured export are
+    near-zero-variance drifts (almost perfectly autocorrelated, with a negligible
+    share of the retained variance), and the saliency built on them picks more
+    than twice as many anchors as PCA-saliency. Pure
     smoothness ordering rewards drift; the PCA-then-weight compromise (variance x
     autocorrelation) is what keeps the chemistry first. MAF stays in the library as
     the literature-native form of the criterion, with this test as the reason it

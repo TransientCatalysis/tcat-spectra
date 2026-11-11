@@ -93,10 +93,9 @@ def test_the_walkthrough_ran_on_every_frame_so_the_reproduction_below_is_not_vac
 def test_the_slsqp_reference_reproduces_the_walkthroughs_fit_to_the_solvers_own_tolerance(export, corrected, walkthrough):
     """Same algorithm, same scipy (1.17.1), different numpy (1.26 in the notebook's
     environment, 2.x here): SLSQP stops at slightly different points on the flat
-    valleys Section 4 of the walkthrough describes. Measured 2026-09-22 over
-    every tenth frame: residual sum of squares within 0.8 %, areas within 3 % of
-    the largest band. Anything tighter would be asserting the solver's
-    rounding, not the method."""
+    valleys Section 4 of the walkthrough describes. The bands asserted below
+    were set from every tenth frame. Anything tighter would be asserting the
+    solver's rounding, not the method."""
     anchors = find_anchors(export.wavenumber, saliency(corrected).values)
     wn = jnp.asarray(export.wavenumber)
     worst_rss, worst_area = 0.0, 0.0
@@ -116,10 +115,10 @@ def test_the_slsqp_reference_reproduces_the_walkthroughs_fit_to_the_solvers_own_
 @pytest.mark.needs_data
 @pytest.mark.slow
 def test_trf_reaches_at_least_the_walkthroughs_residual_on_almost_every_frame(export, corrected, walkthrough):
-    """The default solver against the frozen notebook optimum, all 1999 frames
-    (~30 s). Measured 2026-09-22: TRF's residual is <= the notebook's on 1944
-    frames and within 3 % on the rest -- local optima on the degenerate
-    decomposition, not a solver defect -- with a median improvement of 1.1 %."""
+    """The default solver against the frozen notebook optimum, every frame.
+    TRF's residual is at or below the notebook's on nearly every frame and
+    close on the rest -- local optima on the degenerate decomposition, not a
+    solver defect -- with a small median improvement."""
     anchors = find_anchors(export.wavenumber, saliency(corrected).values)
     fits = fit_frames_trf(export.wavenumber, corrected, anchors)
     wn = jnp.asarray(export.wavenumber)

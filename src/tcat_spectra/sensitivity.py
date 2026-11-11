@@ -112,8 +112,8 @@ def verdict(ad: dict, fd: dict, *, tol=0.05, inert: dict | None = None):
     They are left out of the gap: an inert band has no tangent (its columns are
     refused, so the IFT reports zero), while a finite-difference REFIT is free to
     leave the bound and land somewhere else -- a discontinuity, not a derivative.
-    Measured 2026-09-23: a split fit's audit read a relative gap of 1.0 on one frame
-    entirely from a band whose area was 0.0000 +- 0.0007. The per-band gaps are
+    Measured: a split fit's audit read a relative gap of order one on one frame
+    entirely from a band whose area was zero within its uncertainty. The per-band gaps are
     kept in the record so the excluded band is visible."""
     audit = {}
     ok = True
@@ -217,9 +217,9 @@ def batched_asls_chain(A, d_y, *, lam, p, n_iter, chunk=64):
     (``(F, p)`` each). One vjp per area row and two jvps per frame, exactly as
     the per-frame loop it replaces -- but under one ``jax.jit`` of a ``jax.vmap``,
     chunked because AsLS carries a dense ``n x n`` Cholesky per iteration and
-    ``F x n x n`` doubles for the whole run would not fit. Measured 2026-09-22 on
-    100 frames of the 2054 export: 0.33 s/frame as a Python loop; the batched
-    form reproduces it to 1e-10 absolute (see the caller's test).
+    ``F x n x n`` doubles for the whole run would not fit. Timed on a
+    full run: the Python loop was an order of magnitude slower, and the
+    batched form reproduces it to 1e-10 absolute (see the caller's test).
     """
     from ._jax import jax, jnp
     from .baseline import asls

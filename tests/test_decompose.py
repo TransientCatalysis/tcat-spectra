@@ -53,7 +53,7 @@ def test_nearest_distances_take_the_smaller_gap_inside_and_the_only_gap_at_the_e
 def test_the_walkthroughs_five_components_seven_anchors_and_correlations_reproduce(corrected, export, walkthrough):
     """The discovery stage reproduces Gunnar Sly's notebook end to end, with a
     centred SVD in place of scikit-learn's PCA: same variance ratios, same
-    lag-10 correlations, same seven anchors to the printed precision."""
+    lag-10 correlations, same anchors to the printed precision."""
     s = saliency(corrected, explained_variance=0.999, lag=10, r_threshold=0.1)
     summary = walkthrough["summary"]
     assert s.decomposition.loadings.shape[1] == summary["n_components"] == 5

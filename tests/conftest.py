@@ -1,5 +1,5 @@
-"""Shared fixtures. The real PSU export lives in the private data spoke beside
-this repository; tests that need it carry ``needs_data`` and SKIP when it is
+"""Shared fixtures. The measured export lives in a data spoke that is not public,
+checked out beside this repository; tests that need it carry ``needs_data`` and SKIP when it is
 absent -- and one test asserts the fixtures are non-empty when present, so the
 suite cannot pass vacuously by never seeing the data (fragile 27)."""
 
@@ -40,7 +40,7 @@ def corrected(export):
 
 @pytest.fixture(scope="session")
 def walkthrough():
-    """The notebook's frozen outputs (STRIDE=1 run of 2026-09-22)."""
+    """The notebook's frozen outputs (a full-stride run)."""
     if not REFERENCE.exists():
         pytest.skip("no frozen walkthrough outputs")
     import csv

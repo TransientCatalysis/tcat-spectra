@@ -74,7 +74,7 @@ def test_correct_frames_refuses_an_unknown_method():
 @skip_without_data
 @pytest.mark.needs_data
 def test_every_frame_of_the_export_baselines_to_the_walkthroughs_corrected_absorbance(corrected):
-    """Sanity on the real export: 1999 frames, non-negative by construction, and
+    """Sanity on the measured export: every frame, non-negative by construction, and
     the corrected maximum is where the walkthrough's Figure 3 puts it."""
     assert corrected.shape == (1999, 778)
     assert corrected.min() >= 0.0
