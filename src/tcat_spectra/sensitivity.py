@@ -10,11 +10,11 @@ Call that nuisance vector phi. At an optimum in the unconstrained variable z,
 and areas(theta(z*), eta) follow by the chain rule. One Hessian and one
 mixed-derivative block per frame, both exact by automatic differentiation --
 against thousands of refits for a finite-difference table. This is the
-data-side nuisance column that ``tcat_coox/marginalize.py`` currently obtains
-by finite differences through the MS calibration chain; here it is analytic.
+data-side nuisance column that the kinetics stack currently obtains by finite
+differences through the MS calibration chain; here it is analytic.
 
 Two rules carried over from the kinetics stack, because they were paid for
-there (fragile 16, 23, 42):
+there:
 
 * A tangent is VERIFIED against a finite-difference refit before it is
   reported (``audit``): the AD number is trusted only where re-solving at a

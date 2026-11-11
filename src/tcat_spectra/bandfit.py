@@ -12,7 +12,8 @@ is the bounded least-squares problem Gunnar Sly's walkthrough poses:
         fwhm   in  [fwhm_floor, fwhm_ceiling * d_j]   (1 cm-1, 2.0)
 
 Two implementations, and their names are HASHED into every artifact they mint
-because they are different computations (fragile 16):
+because they are different computations, and fits under different solvers
+must never share an id:
 
 ``slsqp-reference``  The walkthrough's algorithm verbatim -- scipy SLSQP, the
                      spectrum normalised by its maximum, explicit ordering
@@ -32,7 +33,7 @@ because they are different computations (fragile 16):
 Every frame returns a CERTIFICATE -- the gradient norm at the returned point and
 the solver's own status -- because an unconverged optimum fits the data at
 least as well as a converged one and a downstream reader cannot tell them apart
-from the numbers alone (fragile 47).
+from the numbers alone.
 """
 
 from __future__ import annotations
@@ -227,7 +228,7 @@ class FrameFit:
 
     def refused_columns(self) -> np.ndarray:
         """Columns of theta an implicit-function solve must NOT include: on a
-        bound, or belonging to an inert band. Fragile 23's rule, applied here:
+        bound, or belonging to an inert band. The rule, applied here:
         a covariance or a sensitivity is read off the same columns the guard
         kept, never pseudo-inverted through the ones it refused."""
         p = self.n_bands
@@ -454,8 +455,8 @@ def _objective_parts_uncached(wavenumber, anchors_np, eta, basis=None, gas=None,
                               area_pins=None, shape=None):
     """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when
     sigma is given. ``pins`` = {index into the FULL packed vector: held value}: a held
-    column is REMOVED from the optimisation vector (the kinetics stack's convention,
-    fragile 48), which is what a profile likelihood needs. Returns (residual,
+    column is REMOVED from the optimisation vector (the kinetics stack's convention:
+    never held by narrowing its bounds), which is what a profile likelihood needs. Returns (residual,
     jacobian, free_idx): the callables take the FREE vector."""
     from ._jax import jax, jnp
 
@@ -700,7 +701,7 @@ def _frame_result(u, fun, J_full, lo, hi, held, nfev, success, *, p, ne, n_g, n_
         # Free = not on a bound AND not a column of an inert band: a switched-off
         # band's centre and width move nothing, so their columns are zero to
         # rounding and inv(J^T J) through them is not large, it is garbage
-        # (fragile 23; found by a synthetic test whose linearised sigma came out
+        # (found by a synthetic test whose linearised sigma came out
         # 4x the profile's because of exactly this).
         inert_h = h <= 1e-6 * y_max
         free = ~(at_lo | at_hi)

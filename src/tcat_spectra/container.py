@@ -19,7 +19,7 @@ A ZIP is ONE file, so a manifest entry carries one sha256 and the bytes host
 anywhere a file can. The write is DETERMINISTIC -- fixed ZIP timestamps,
 sorted member order, a deterministic codec -- so re-running a converter on the
 same input yields the same bytes and the same checksum, and CI can regenerate a
-canonical file and diff it (the make_examples.py rule, fragile 7).
+canonical file and diff it (generated files are regenerated, never edited by hand).
 """
 
 from __future__ import annotations

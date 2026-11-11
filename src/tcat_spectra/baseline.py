@@ -34,7 +34,7 @@ parameter on the tools that apply one, because they give different areas:
 
 Which one is right is not a library decision. The tools hash the choice and its
 hyperparameters so two analyses under different baselines can never collide on
-one artifact id (fragile 2).
+one artifact id: anything that affects an output must be hashed.
 """
 
 from __future__ import annotations
