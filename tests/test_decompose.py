@@ -3,8 +3,6 @@ import pytest
 
 from tcat_spectra.decompose import centred_svd, find_anchors, lag_autocorrelation, nearest_distances, saliency
 
-from conftest import skip_without_data
-
 
 def test_a_rank_two_matrix_has_two_components_and_the_rest_is_float_dust():
     rng = np.random.default_rng(1)
@@ -46,19 +44,3 @@ def test_anchors_respect_the_minimum_separation_on_a_descending_axis():
 def test_nearest_distances_take_the_smaller_gap_inside_and_the_only_gap_at_the_ends():
     assert np.array_equal(nearest_distances([0.0, 10.0, 15.0, 40.0]), [10.0, 5.0, 5.0, 25.0])
     assert np.array_equal(nearest_distances([3.0]), [0.0])
-
-
-@skip_without_data
-@pytest.mark.needs_data
-def test_the_walkthroughs_five_components_seven_anchors_and_correlations_reproduce(corrected, export, walkthrough):
-    """The discovery stage reproduces Gunnar Sly's notebook end to end, with a
-    centred SVD in place of scikit-learn's PCA: same variance ratios, same
-    lag-10 correlations, same anchors to the printed precision."""
-    s = saliency(corrected, explained_variance=0.999, lag=10, r_threshold=0.1)
-    summary = walkthrough["summary"]
-    assert s.decomposition.loadings.shape[1] == summary["n_components"] == 5
-    assert np.allclose(s.decomposition.evr, summary["evr"], rtol=1e-9)
-    assert np.allclose(s.r, summary["r_lag10"], atol=1e-9)
-    anchors = find_anchors(export.wavenumber, s.values, min_separation=20.0, prominence_fraction=0.1)
-    assert np.allclose(anchors, summary["peak_wn"], atol=1e-6)
-    assert len(anchors) == 7

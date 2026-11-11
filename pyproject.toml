@@ -39,5 +39,4 @@ testpaths = ["tests"]
 addopts = "-ra"
 markers = [
     "slow: a full-campaign fit against real data; minutes, not seconds",
-    "needs_data: requires measured IR data that is not public, checked out beside this repository",
 ]

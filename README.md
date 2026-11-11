@@ -28,8 +28,8 @@ computation appearing in two implementations goes
 
 The pipeline is Gunnar L. Sly's (Penn State) *Fitting Transient IR Spectra Without
 Assuming the Chemistry* walkthrough, 2026-09. Frozen outputs of a full run of his
-notebook on a measured export are kept in a data spoke that is not public; the
-tests marked `needs_data` reproduce them and skip when that spoke is absent.
+notebook on a measured export are kept in a data spoke that is not public, and
+the tests that reproduce them live with that data. The tests here are synthetic.
 
 Two things measured while porting, both recorded in the tests rather than
 asserted: the walkthrough's SLSQP ordering constraints are **redundant** under
