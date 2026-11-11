@@ -75,3 +75,50 @@ def test_resolution_is_one_for_isolated_bands_and_low_for_a_buried_one():
     buried = np.array([2000.0, 2004.0, 1.0, 0.05, 20.0, 10.0])
     R = resolution_scores(wn, buried)
     assert R[0] > 0.9 and R[1] < 0.05
+
+
+def test_a_lone_bands_boxes_are_sized_from_the_declared_spacing_not_from_zero():
+    """One anchor has no neighbour, so its nearest distance is zero and boxes sized
+    from it were [a, a] for the centre and [floor, 0] for the width. Every path now
+    sizes a lone band's boxes from the declared lone-band spacing."""
+    from tcat_spectra.bandfit import band_boxes
+    from tcat_spectra.decompose import LONE_BAND_SPACING_CM1 as D
+
+    anchor = np.array([2072.0])
+    lo, hi = bounds_from_anchors(anchor, 0.7, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0)
+    assert np.allclose(lo, [2072.0 - D / 4, 0.0, 1.0]) and np.allclose(hi, [2072.0 + D / 4, 0.7, 2 * D])
+    assert np.all(np.asarray(lo) < np.asarray(hi))
+    c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchor)
+    assert (c_lo[0], c_hi[0], w_lo[0], w_hi[0], d[0]) == (2072.0 - D / 4, 2072.0 + D / 4, 1.0, 2 * D, D)
+
+
+@pytest.mark.parametrize("which, bounds, kind", [
+    ("fwhm_bounds", [[30.0, 60.0], [1.0, 0.0], [5.0, 40.0], [5.0, 40.0]], "inverted"),
+    ("centre_bounds", [[1840.0, 1860.0], [2090.0, 2090.0], [2105.0, 2115.0], [2330.0, 2350.0]], "empty"),
+    ("fwhm_bounds", [[30.0, 60.0], [1.0, float("nan")], [5.0, 40.0], [5.0, 40.0]], "not finite"),
+])
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_an_empty_or_inverted_box_is_refused_by_band_before_any_frame_is_fitted(
+        synthetic, monkeypatch, solver, which, bounds, kind):
+    """The solver used to be handed the box and raise from inside the optimiser, with
+    no band named. The refusal now names the band, the parameter and the bounds, and
+    it GATES: the optimiser is never called."""
+    import scipy.optimize
+    from tcat_spectra.bandfit import BoxError
+
+    def never(*a, **k):
+        raise AssertionError("the optimiser was reached with a box no fit can use")
+
+    # Both fitters import their optimiser from scipy.optimize when called.
+    monkeypatch.setattr(scipy.optimize, "least_squares", never)
+    monkeypatch.setattr(scipy.optimize, "minimize", never)
+    wn, y = synthetic["wn"], synthetic["bands"]
+    with pytest.raises(BoxError) as caught:
+        if solver == "slsqp-reference":
+            fit_frame_slsqp(wn, y, synthetic["anchors"], **{which: np.array(bounds)})
+        else:
+            fit_frames_trf(wn, y[None], synthetic["anchors"], **{which: np.array(bounds)})
+    message = str(caught.value)
+    assert "band 2 of 4" in message and "2090.00 cm-1" in message and kind in message
+    assert ("width" if which == "fwhm_bounds" else "centre") in message
+    assert str(float(bounds[1][0])) in message

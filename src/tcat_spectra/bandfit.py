@@ -42,7 +42,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .decompose import nearest_distances
+from .decompose import band_spacing, nearest_distances
 
 SOLVERS = ("slsqp-reference", "trf-jax")
 WARM_STARTS = ("none", "previous")
@@ -64,7 +64,7 @@ def bounds_from_anchors(anchors, y_max, *, centre_drift=0.25, fwhm_ceiling=2.0, 
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap; "
                          f"got {centre_drift}")
     anchors = jnp.asarray(anchors)
-    d = jnp.asarray(nearest_distances(np.asarray(anchors)))
+    d = jnp.asarray(band_spacing(np.asarray(anchors)))
     p = anchors.shape[0]
     lo = jnp.concatenate([anchors - centre_drift * d, jnp.zeros(p), jnp.full((p,), fwhm_floor)])
     hi = jnp.concatenate([anchors + centre_drift * d, jnp.full((p,), y_max), fwhm_ceiling * d])
@@ -254,9 +254,7 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
     y = np.asarray(y, dtype=float)
     anchors = np.asarray(anchors, dtype=float)
     p = len(anchors)
-    dist = nearest_distances(anchors)
-    if p == 1:
-        dist = np.array([50.0])
+    dist = band_spacing(anchors)
     norm = float(y.max())
     if norm <= 0:
         theta = np.concatenate([anchors, np.zeros(p), dist * 0.25])
@@ -268,6 +266,7 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
     w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * dist) if fwhm_bounds is None \
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    check_boxes(anchors, c_lo, c_hi, w_lo, w_hi)
     lo = np.concatenate([c_lo, np.zeros(p), w_lo])
     hi = np.concatenate([c_hi, np.full(p, ys.max()), w_hi])
     bounds = list(zip(lo, hi))
@@ -399,15 +398,44 @@ def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None):
     return lo, hi, x_scale
 
 
+class BoxError(ValueError):
+    """A band's centre or width box cannot bound a fit: empty, inverted or not finite."""
+
+
+def check_boxes(anchors, c_lo, c_hi, w_lo, w_hi) -> None:
+    """Refuse a box no bounded fit can use, naming the band, the parameter and the bounds.
+
+    A bounded least-squares solver needs lower < upper for every free variable.
+    Handed an empty or inverted box it either raises from deep inside the
+    optimiser with no band named, or (clipping a start into the box) returns a
+    point that was never fitted. Checked where the boxes are made, before any
+    frame is touched.
+    """
+    anchors = np.asarray(anchors, dtype=float)
+    for j, anchor in enumerate(anchors):
+        for what, lo, hi in (("centre", c_lo[j], c_hi[j]), ("width (FWHM)", w_lo[j], w_hi[j])):
+            lo, hi = float(lo), float(hi)
+            if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
+                continue
+            kind = ("not finite" if not (np.isfinite(lo) and np.isfinite(hi))
+                    else "empty" if lo == hi else "inverted")
+            raise BoxError(
+                f"band {j + 1} of {len(anchors)} (anchor {anchor:.2f} cm-1): the {what} box "
+                f"[{lo}, {hi}] is {kind}; a bounded fit needs lower < upper")
+
+
 def band_boxes(anchors_np, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None):
-    """The per-band centre and width boxes from the anchors (or the spec's explicit bounds)."""
+    """The per-band centre and width boxes from the anchors (or the spec's explicit bounds).
+
+    Sized from ``band_spacing``, so a lone band takes the declared lone-band
+    spacing; refused by ``check_boxes`` when any box is empty or inverted."""
     p = len(anchors_np)
-    d = np.diff(anchors_np)
-    d = np.minimum(np.concatenate([[d[0]], d]), np.concatenate([d, [d[-1]]])) if p > 1 else np.array([50.0])
+    d = band_spacing(anchors_np)
     c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
     w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    check_boxes(anchors_np, c_lo, c_hi, w_lo, w_hi)
     return c_lo, c_hi, w_lo, w_hi, d
 
 
@@ -564,11 +592,12 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     anchors_np = np.asarray(anchors, dtype=float)
     p = len(anchors_np)
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
-    d = nearest_distances(anchors_np)
-    if p == 1:
-        d = np.array([50.0])      # a lone band has no neighbour; a 50 cm-1 spacing is the box it gets
     if centre_drift >= 0.5:
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap")
+    # One rule for every path (a lone band takes the declared lone-band spacing), and
+    # an empty or inverted box is refused here, by band, before any frame is fitted.
+    c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchors_np, centre_drift, fwhm_ceiling, fwhm_floor,
+                                           centre_bounds, fwhm_bounds)
 
     from ._jax import jax, jnp
     from .lineshape import DEFAULT_SHAPE
@@ -586,10 +615,6 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     # leave a hand-written derivative behind (the split form's cosh did, once).
     area_fn = jax.jit(lambda uu: shape.areas(uu[: 3 * p], uu[3 * p:3 * p + ne], eta))
     area_jac = jax.jit(jax.jacfwd(area_fn))
-    c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
-        else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
-    w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
-        else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
     if np.any(c_hi[:-1] >= c_lo[1:]):
         raise ValueError("adjacent centre boxes overlap; the ordering the solver relies on is not guaranteed")
     gas_integral = None

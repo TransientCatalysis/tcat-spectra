@@ -19,10 +19,22 @@ computation appearing in two implementations goes
 | `container` | The 2-D spectral container: a Zarr v3 group in ONE ZipStore file, written deterministically. First Zarr in the framework. | numpy + zarr |
 | `beer_lambert` | `A = -log10(I / I0)`, with the reference as a differentiable input. | JAX |
 | `baseline` | `rubberband` (Gunnar Sly's; support in numpy, interpolation differentiable), `asls` (Eilers; differentiable in lambda, p), a B-spline basis for `joint-spline`. | both |
-| `decompose` | Centred SVD, lag autocorrelation, the saliency spectrum, anchor picking. Reproduces the walkthrough's components and anchors on its own measured export without scikit-learn. | numpy |
+| `decompose` | Centred SVD, lag autocorrelation, the saliency spectrum, anchor picking (prominence floor relative to the median saliency, or to its maximum for a sparse spectrum), band spacing. Reproduces the walkthrough's components and anchors on its own measured export without scikit-learn. | numpy |
 | `lineshape` | Gaussian / Lorentzian / pseudo-Voigt with `eta` as a parameter, analytic areas. | JAX |
 | `bandfit` | Two named solvers: `slsqp-reference` (the walkthrough verbatim) and `trf-jax` (bounded TRF with an AD Jacobian, the default). Per-frame certificates; `refused_columns()`. | scipy + JAX |
 | `sensitivity` | `d areas / d assumptions` by the implicit function theorem at the optimum, audited against a finite-difference refit. | JAX |
+
+## Boxes, and a band with no neighbour
+
+Every centre and width box is sized from a band's **spacing**: its distance to the nearest
+neighbour (`decompose.band_spacing`). A lone band has no neighbour, so it takes one declared
+spacing, `decompose.LONE_BAND_SPACING_CM1` = 50 cm-1 -- with the default fractions a centre
+box of +/- 12.5 cm-1 and a width of 1 to 100 cm-1. One number for the fitters and for the
+boxes a discovery writes into a specification.
+
+A box with lower >= upper is refused where the boxes are made (`bandfit.check_boxes`,
+raising `BoxError`), naming the band, the parameter and the bounds, before any frame is
+fitted -- not left for the optimiser to reject without saying which band.
 
 ## Provenance of the method
 

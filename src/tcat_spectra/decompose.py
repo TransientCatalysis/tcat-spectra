@@ -117,21 +117,43 @@ def saliency(matrix: np.ndarray, *, explained_variance: float = 0.999, lag: int 
     return Saliency(values=S, weights=weights, r=r, kept=kept, decomposition=dec)
 
 
+#: What the prominence floor of ``find_anchors`` is a fraction OF.
+#:
+#: ``median`` is the source walkthrough's rule and the default: the floor is a
+#: fraction of the MEDIAN saliency. It reads as intended where bands fill the
+#: axis, so that the median is a typical band's saliency. Where they do not --
+#: one or two bands on an otherwise empty window -- the median is the noise
+#: level, a tenth of it is below every ripple, and every ripple that clears the
+#: minimum separation is returned as an anchor.
+#:
+#: ``max`` makes the floor a fraction of the LARGEST saliency: a peak is kept
+#: when it stands at least that fraction of the strongest feature's height above
+#: its surroundings, whatever the rest of the axis holds. It cannot return a
+#: ripple beside a band, and it cannot find a band much weaker than the
+#: strongest one; that is what the per-regime discovery and the BIC count are for.
+PROMINENCE_REFERENCES = ("median", "max")
+
+
 def find_anchors(wavenumber: np.ndarray, values: np.ndarray, *, min_separation: float = 20.0,
-                 prominence_fraction: float = 0.1) -> np.ndarray:
+                 prominence_fraction: float = 0.1, prominence_reference: str = "median") -> np.ndarray:
     """Peak positions of ``values(wavenumber)``, ascending in wavenumber.
 
     ``min_separation`` is in wavenumber units and is converted with the MEDIAN
     absolute spacing, because the axis may be descending and need not be
-    uniform. ``prominence_fraction`` multiplies the median of ``values``.
+    uniform. ``prominence_fraction`` multiplies the median of ``values``, or
+    their maximum under ``prominence_reference="max"`` (``PROMINENCE_REFERENCES``).
     """
     from scipy.signal import find_peaks
 
+    if prominence_reference not in PROMINENCE_REFERENCES:
+        raise ValueError(f"prominence_reference must be one of {PROMINENCE_REFERENCES}, "
+                         f"got {prominence_reference!r}")
     wavenumber = np.asarray(wavenumber, dtype=float)
     values = np.asarray(values, dtype=float)
     dx = float(np.median(np.abs(np.diff(wavenumber))))
     distance = int(np.ceil(min_separation / dx))
-    idx, _ = find_peaks(values, distance=distance, prominence=float(np.median(values)) * prominence_fraction)
+    reference = float(np.median(values)) if prominence_reference == "median" else float(np.max(values))
+    idx, _ = find_peaks(values, distance=distance, prominence=reference * prominence_fraction)
     return np.sort(wavenumber[idx])
 
 
@@ -147,6 +169,27 @@ def nearest_distances(positions: np.ndarray) -> np.ndarray:
     if n > 2:
         out[1:-1] = np.minimum(gaps[:-1], gaps[1:])
     return out
+
+
+#: The spacing a LONE band is given, in cm-1. Every box in this library is sized
+#: from a band's distance to its nearest neighbour (centre within a fraction of
+#: it, width up to a multiple of it), and a lone band has no neighbour: its
+#: nearest distance is zero, and boxes sized from zero are empty. So a lone band
+#: takes this declared spacing instead -- with the default fractions, a centre
+#: box of +/- 12.5 cm-1 and a width of up to 100 cm-1. A constant of the
+#: source, so it is hashed through every tool's digest; one number for the
+#: fitters AND for the boxes a discovery writes into a specification, which
+#: used to disagree (the fitters had it inline, three times; the writer did not).
+LONE_BAND_SPACING_CM1 = 50.0
+
+
+def band_spacing(positions: np.ndarray) -> np.ndarray:
+    """The spacing each band's boxes are sized from: ``nearest_distances``, and
+    ``LONE_BAND_SPACING_CM1`` for a band with no neighbour."""
+    x = np.asarray(positions, dtype=float)
+    if len(x) == 1:
+        return np.array([LONE_BAND_SPACING_CM1])
+    return nearest_distances(x)
 
 
 # ------------------------------------------------- maximum autocorrelation factors
