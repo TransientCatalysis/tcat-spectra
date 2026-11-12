@@ -3,8 +3,8 @@
   "format": 2,
   "packages": {
     "tcat_spectra": {
-      "version": "0.1.0",
-      "digest": "acb1db9346bd41435f0f9f64ddb515c4de4ea400d318dc76bfe895f15ca0ed9b",
+      "version": "0.2.0",
+      "digest": "3eb53b4570c4fb644616792ad8488f4d4623f7ff3fa1df7b03019639b44acd40",
       "files": 15
     }
   }

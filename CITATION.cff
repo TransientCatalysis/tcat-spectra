@@ -7,7 +7,7 @@ abstract: >-
   A library declared by tcat-calibrate-ir and tcat-peaks-ir; mints no artifacts. The method is
   Gunnar L. Sly's (Penn State) transient-IR peak-fitting walkthrough, 2026.
 type: software
-version: 0.1.0
+version: 0.2.0
 date-released: "2026-09-22"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-spectra"

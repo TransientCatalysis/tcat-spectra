@@ -1,15 +1,27 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-spectra"
-version = "0.1.0"
+dynamic = ["version"]
 description = "The spectroscopy library behind the tcat IR tools: Beer-Lambert, baselines, low-rank saliency, line shapes, differentiable band fitting and its sensitivities. Mints nothing."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 # numpy is required because every public function here takes and returns arrays.
 # The tool standard is NOT a dependency: nothing here imports it (a tool that declares
 # this library computes its digest through the tool's own SDK); `tcat-spoke
@@ -32,8 +44,17 @@ dev = ["pytest>=7", "tcat-tool-standard>=0.5"]
 Homepage = "https://github.com/TransientCatalysis/tcat-spectra"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
 
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_spectra.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
+[tool.setuptools.package-data]
+tcat_spectra = ["_tcat_build.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -192,6 +192,23 @@ def band_spacing(positions: np.ndarray) -> np.ndarray:
     return nearest_distances(x)
 
 
+def width_spacing(positions: np.ndarray) -> np.ndarray:
+    """The spacing a band's WIDTH box is sized from: ``band_spacing``, capped at
+    ``LONE_BAND_SPACING_CM1``.
+
+    A band far from every neighbour used to take a width box of fwhm_ceiling times
+    the distance to that neighbour -- hundreds of cm-1 for a bridge-bonded band
+    well below the atop bands -- so on frames where the band is ABSENT the fit
+    filled the box with a broad, low pedestal and reported its area as signal.
+    Distance to a neighbour says how much room a band has, not how broad it can
+    be; past the lone-band spacing a band is as alone as a lone band, so it takes
+    the lone band's width box. The centre box keeps the full spacing: a band that
+    shifts with coverage needs the room, and an absent band cannot invent area by
+    moving.
+    """
+    return np.minimum(band_spacing(positions), LONE_BAND_SPACING_CM1)
+
+
 # ------------------------------------------------- maximum autocorrelation factors
 
 def maf(matrix: np.ndarray, n_components: int | None = None, n_pcs: int = 20) -> Decomposition:
