@@ -27,7 +27,7 @@ DELTA_CHI2_95 = 3.841458820694124   # chi-square(1) at 0.95
 
 def profile_area(wavenumber, y, anchors, j, fit, *, eta=0.5, centre_bounds=None, fwhm_bounds=None, gas=None,
                  sigma=None, rho=0.0, basis=None, delta_chi2=DELTA_CHI2_95, rel_tol=0.01, max_steps=24,
-                 first_step=0.05, shape=None) -> dict:
+                 first_step=0.05, shape=None, height_cap=None) -> dict:
     """Profile band ``j``'s area on one frame, starting from ``fit`` (a FrameFit with ``u`` and ``chi2``).
 
     Returns area_lo / area_hi (nan when that side did not cross), the state of each
@@ -52,7 +52,7 @@ def profile_area(wavenumber, y, anchors, j, fit, *, eta=0.5, centre_bounds=None,
         nonlocal n_refits, moved
         f = fit_frames_trf(wavenumber, np.asarray(y)[None], anchors, eta=eta, centre_bounds=centre_bounds,
                            fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis,
-                           area_pins={j: float(a)}, start=fit.u, shape=shape)[0]
+                           area_pins={j: float(a)}, start=fit.u, shape=shape, height_cap=height_cap)[0]
         n_refits += 1
         if f.chi2 < chi2_0 - 1e-6 * max(1.0, chi2_0):
             moved = True

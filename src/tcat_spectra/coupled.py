@@ -41,7 +41,8 @@ class CoupledFit:
 
 def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                        fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None, sigma=None,
-                       rho=0.0, max_nfev=60, chunk=128, ftol=1e-8, xtol=1e-8, gtol=1e-8, shape=None) -> CoupledFit:
+                       rho=0.0, max_nfev=60, chunk=128, ftol=1e-8, xtol=1e-8, gtol=1e-8, shape=None,
+                       height_cap=None) -> CoupledFit:
     # gtol is accepted for signature compatibility; termination is on the objective's gain
     # and the projected step (a banded Gauss-Newton has no separate gradient test).
     """Refit every frame jointly from the per-frame optima ``warm`` (list of FrameFit)."""
@@ -60,7 +61,8 @@ def fit_frames_coupled(wavenumber, Y, anchors, warm, *, smoothness, eta=0.5, cen
     residual, jacobian, free_idx = _objective_parts(wavenumber, anchors_np, eta, basis, gas, sigma, rho, shape=shape)
     m = len(free_idx)
     c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchors_np, centre_drift, fwhm_ceiling, fwhm_floor, centre_bounds, fwhm_bounds)
-    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(max(Y[i].max(), 1e-12)), gas, n_b, shape) for i in range(F)]
+    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(max(Y[i].max(), 1e-12)), gas, n_b, shape, height_cap)
+             for i in range(F)]
     area_fn = jax.jit(lambda uu: shape.areas(uu[: 3 * p], uu[3 * p:3 * p + ne], eta))
     LO = np.concatenate([b[0] for b in boxes]); HI = np.concatenate([b[1] for b in boxes])
     XS = np.concatenate([b[2] for b in boxes])

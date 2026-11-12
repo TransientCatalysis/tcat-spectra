@@ -122,3 +122,27 @@ def test_an_empty_or_inverted_box_is_refused_by_band_before_any_frame_is_fitted(
     assert "band 2 of 4" in message and "2090.00 cm-1" in message and kind in message
     assert ("width" if which == "fwhm_bounds" else "centre") in message
     assert str(float(bounds[1][0])) in message
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_a_stated_height_cap_is_enforced_and_a_loose_one_changes_nothing(synthetic, solver):
+    """A band specification may state an upper bound on a height. It used to be read
+    by nobody: every height ran to the frame's maximum. A cap below the fitted height
+    now binds; a cap above every height leaves the fit exactly as it was."""
+    wn, y, anchors = synthetic["wn"], synthetic["bands"], synthetic["anchors"]
+
+    def fit(cap=None):
+        if solver == "slsqp-reference":
+            return fit_frame_slsqp(wn, y, anchors, height_cap=cap)
+        return fit_frames_trf(wn, y[None], anchors, height_cap=cap, workers=0)[0]
+
+    free = fit()
+    p = len(anchors)
+    heights = free.theta[p:2 * p]
+    loose = fit(np.full(p, 10.0))
+    assert np.array_equal(loose.theta, free.theta)
+    cap = heights.copy()
+    cap[1] = 0.5 * heights[1]
+    tight = fit(cap)
+    assert tight.theta[p + 1] <= cap[1] * (1 + 1e-9)
+    assert tight.at_bound[p + 1]

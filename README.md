@@ -54,7 +54,7 @@ between the two, which is that section's point made quantitative.
 ## Install
 
 ```bash
-pip install -e ".[fit,dev]"     # numpy, scipy, jax, optimistix, zarr
+pip install -e ".[fit,dev]"     # numpy, scipy, jax, zarr>=3
 pytest -q -m "not slow"          # ~40 s; the reproduction tests need measured data that is not public, and skip without it
 ```
 

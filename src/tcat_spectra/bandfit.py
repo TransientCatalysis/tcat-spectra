@@ -239,7 +239,8 @@ class FrameFit:
 # ------------------------------------------------------------ SLSQP reference
 
 def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
-                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, maxiter=500) -> FrameFit:
+                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, maxiter=500,
+                    height_cap=None) -> FrameFit:
     """Gunnar Sly's ``fit_spectra``, kept verbatim as the regression reference.
 
     numpy/scipy only. The spectrum is divided by its maximum, heights and areas
@@ -268,7 +269,8 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
     check_boxes(anchors, c_lo, c_hi, w_lo, w_hi)
     lo = np.concatenate([c_lo, np.zeros(p), w_lo])
-    hi = np.concatenate([c_hi, np.full(p, ys.max()), w_hi])
+    h_hi = np.full(p, ys.max()) if height_cap is None else np.minimum(ys.max(), np.asarray(height_cap, float) / norm)
+    hi = np.concatenate([c_hi, h_hi, w_hi])
     bounds = list(zip(lo, hi))
     constraints = [{"type": "ineq", "fun": (lambda x, i=i: x[i + 1] - x[i])} for i in range(p - 1)]
 
@@ -376,17 +378,21 @@ def whitener(sigma, rho):
     return apply
 
 
-def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None):
+def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None, height_cap=None):
     """Bounds and TRF scales of the packed vector [theta (3p), shape extra, gas, baseline]
     for one frame. x_scale: centres in cm-1, heights in absorbance, widths in cm-1 --
-    three scales two orders apart; TRF's scaling makes the trust region round."""
+    three scales two orders apart; TRF's scaling makes the trust region round.
+
+    Heights run from 0 to the FRAME's maximum, or to ``height_cap`` (p,) where that
+    is lower: a cap a band specification states, read rather than ignored."""
     from .lineshape import DEFAULT_SHAPE
 
     shape = shape or DEFAULT_SHAPE
     p = len(c_lo)
     e_lo, e_hi = shape.extra_bounds(p)
     lo = np.concatenate([c_lo, np.zeros(p), w_lo, e_lo])
-    hi = np.concatenate([c_hi, np.full(p, y_max), w_hi, e_hi])
+    h_hi = np.full(p, y_max) if height_cap is None else np.minimum(y_max, np.asarray(height_cap, float))
+    hi = np.concatenate([c_hi, h_hi, w_hi, e_hi])
     x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0), shape.extra_scale(p)])
     if gas is not None and gas.n:
         lo = np.concatenate([lo, gas.lower()])
@@ -529,7 +535,8 @@ def _objective_parts_uncached(wavenumber, anchors_np, eta, basis=None, gas=None,
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None,
                    sigma=None, rho=0.0, warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10,
-                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None, workers=None) -> list[FrameFit]:
+                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None, workers=None,
+                   height_cap=None) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
@@ -545,8 +552,9 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     not care how the point was found.
 
     ``centre_bounds`` / ``fwhm_bounds`` ``(p, 2)`` override the multiplier rule
-    with explicit boxes -- what a band model-spec carries. Heights are always
-    bounded by the FRAME's maximum, which a spec cannot know.
+    with explicit boxes -- what a band model-spec carries. Heights are bounded by
+    the FRAME's maximum, which a spec cannot know, and by ``height_cap`` (p,) where a
+    spec states a lower cap.
 
     ``gas``: a ``GasTemplates`` adds whole rovibrational envelopes (one amplitude,
     temperature and width each) after the bands. ``sigma`` ``(n,)`` with ``rho``
@@ -583,7 +591,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             eta=eta, centre_drift=centre_drift, fwhm_ceiling=fwhm_ceiling, fwhm_floor=fwhm_floor,
             centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, basis=basis, gas=gas, sigma=sigma, rho=rho,
             warm_start=warm_start, ftol=ftol, xtol=xtol, gtol=gtol, max_nfev=max_nfev, pins=pins,
-            area_pins=area_pins, shape=shape))
+            area_pins=area_pins, shape=shape, height_cap=height_cap))
     from scipy.optimize import least_squares
 
 
@@ -631,7 +639,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     for i in range(Y.shape[0]):
         y = Y[i]
         y_max = float(max(y.max(), 1e-12))
-        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b, shape)
+        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b, shape, height_cap)
         if start is not None and not out:
             theta0 = np.array(start, dtype=float).copy()      # a caller's full packed start (profiles, refits)
         elif warm_start == "previous" and out:
@@ -756,7 +764,8 @@ def _frame_result(u, fun, J_full, lo, hi, held, nfev, success, *, p, ne, n_g, n_
 
 def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0,
                        centre_bounds=None, fwhm_bounds=None, basis=None, gas=None, sigma=None, rho=0.0,
-                       shape=None, max_iter=300, ftol=1e-10, xtol=1e-10, gtol=1e-8, chunk=256) -> list[FrameFit]:
+                       shape=None, max_iter=300, ftol=1e-10, xtol=1e-10, gtol=1e-8, chunk=256,
+                       height_cap=None) -> list[FrameFit]:
     """Every frame at once: a projected Levenberg-Marquardt in the fitter's scaled
     variables, vmapped over frames. Solver name ``lm-jax-batched``.
 
@@ -807,7 +816,7 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
 
     F = Y.shape[0]
     y_max = np.maximum(Y.max(axis=1), 1e-12)
-    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(y_max[i]), gas, n_b, shape) for i in range(F)]
+    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(y_max[i]), gas, n_b, shape, height_cap) for i in range(F)]
     LO = np.stack([b[0] for b in boxes]); HI = np.stack([b[1] for b in boxes]); XS = np.stack([b[2] for b in boxes])
     U0 = np.stack([np.concatenate([initial_theta(wavenumber, Y[i], anchors_np), shape.extra_start(p, eta),
                                    gas.start(float(y_max[i])) if n_g else np.zeros(0), np.zeros(n_b)]) for i in range(F)])
