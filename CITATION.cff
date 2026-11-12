@@ -8,7 +8,7 @@ abstract: >-
   Gunnar L. Sly's (Penn State) transient-IR peak-fitting walkthrough, 2026.
 type: software
 version: 0.2.0
-date-released: "2026-09-22"
+date-released: "2026-11-12"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-spectra"
 keywords:
