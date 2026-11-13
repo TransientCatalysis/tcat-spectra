@@ -180,6 +180,7 @@ class FrameFit:
     gas_templates: "GasTemplates | None" = None        # the packing `gas` follows
     shape_params: np.ndarray | None = None             # (shape.n_extra(p),) per-band eta or asymmetry, else empty
     shape: "Shape | None" = None                       # the line-shape family the packing follows
+    trust_region_solver: str = "exact"                 # "lsmr-after-svd-failure" when the exact step failed (see fit_frames_trf)
 
     def refused_columns_full(self) -> np.ndarray:
         """`refused_columns()` extended over the full packed vector: gas and baseline
@@ -656,10 +657,23 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         for i_pin, v_pin in pins.items():                     # a held value sits where it is held
             if v_pin is not None:
                 theta0[i_pin] = v_pin
-        res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx],
-                            jac=lambda uf: np.asarray(jacobian(uf, y)), bounds=(lo[free_idx], hi[free_idx]),
-                            method="trf", x_scale=x_scale[free_idx], ftol=ftol, xtol=xtol, gtol=gtol,
-                            max_nfev=max_nfev)
+        solve = dict(jac=lambda uf: np.asarray(jacobian(uf, y)), bounds=(lo[free_idx], hi[free_idx]),
+                     method="trf", x_scale=x_scale[free_idx], ftol=ftol, xtol=xtol, gtol=gtol,
+                     max_nfev=max_nfev)
+        trust_region_solver = "exact"
+        try:
+            res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx], **solve)
+        except np.linalg.LinAlgError:
+            # SciPy's exact trust-region step takes an SVD of the Jacobian rescaled by the
+            # distance to each bound, and near a bound that rescaling can stop LAPACK
+            # converging on a FINITE matrix (measured: an 18-band discovery refit with a
+            # CO2 template, whose raw Jacobian decomposes with either driver). One frame
+            # must not abort a run, and must not pass silently either: the frame is
+            # re-solved with the SVD-free `lsmr` step, its convergence flag is that
+            # solve's own, and the frame records which step it took.
+            res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx],
+                                tr_solver="lsmr", **solve)
+            trust_region_solver = "lsmr-after-svd-failure"
         u = theta0.copy()
         u[free_idx] = res.x
         for j, a in area_pins.items():                        # the held area's implied height
@@ -670,6 +684,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         out.append(_frame_result(u, np.asarray(res.fun), J_full, lo, hi, held, int(res.nfev), bool(res.success),
                                  p=p, ne=ne, n_g=n_g, n_b=n_b, gas=gas, shape=shape, area_fn=area_fn,
                                  area_jac=area_jac, weighted=sigma is not None, y_max=y_max, gas_integral=gas_integral))
+        out[-1].trust_region_solver = trust_region_solver
     return out
 
 
