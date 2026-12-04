@@ -12,7 +12,8 @@ is the bounded least-squares problem Gunnar Sly's walkthrough poses:
         fwhm   in  [fwhm_floor, fwhm_ceiling * d_j]   (1 cm-1, 2.0)
 
 Two implementations, and their names are HASHED into every artifact they mint
-because they are different computations (fragile 16):
+because they are different computations, and fits under different solvers
+must never share an id:
 
 ``slsqp-reference``  The walkthrough's algorithm verbatim -- scipy SLSQP, the
                      spectrum normalised by its maximum, explicit ordering
@@ -32,7 +33,7 @@ because they are different computations (fragile 16):
 Every frame returns a CERTIFICATE -- the gradient norm at the returned point and
 the solver's own status -- because an unconverged optimum fits the data at
 least as well as a converged one and a downstream reader cannot tell them apart
-from the numbers alone (fragile 47).
+from the numbers alone.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .decompose import nearest_distances
+from .decompose import band_spacing, nearest_distances
 
 SOLVERS = ("slsqp-reference", "trf-jax")
 WARM_STARTS = ("none", "previous")
@@ -63,7 +64,7 @@ def bounds_from_anchors(anchors, y_max, *, centre_drift=0.25, fwhm_ceiling=2.0, 
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap; "
                          f"got {centre_drift}")
     anchors = jnp.asarray(anchors)
-    d = jnp.asarray(nearest_distances(np.asarray(anchors)))
+    d = jnp.asarray(band_spacing(np.asarray(anchors)))
     p = anchors.shape[0]
     lo = jnp.concatenate([anchors - centre_drift * d, jnp.zeros(p), jnp.full((p,), fwhm_floor)])
     hi = jnp.concatenate([anchors + centre_drift * d, jnp.full((p,), y_max), fwhm_ceiling * d])
@@ -92,9 +93,9 @@ class GasTemplates:
     Why the temperature is shared: the species sit in one cell at one temperature.
     Left free per species, a weak, overlapped envelope (CO under a surface band)
     runs to the temperature ceiling and serves as a broad pedestal -- measured
-    2026-09-23 on the 2054 export: CO pinned at 800 K in most frames while the
-    isolated CO2 envelope read 387 K throughout. Tying them lets the resolved
-    species set the shape of the buried one."""
+    on a CO/O2 dosing run: CO sat on the ceiling in most frames while the
+    isolated CO2 envelope read a steady, physical temperature. Tying them lets the
+    resolved species set the shape of the buried one."""
     species: tuple[str, ...]
     T_bounds: tuple[float, float] = (250.0, 800.0)
     width_bounds: tuple[float, float] = (2.0, 16.0)
@@ -106,8 +107,8 @@ class GasTemplates:
     # broadening that is small beside it at these resolutions, so it too is one
     # number for the spectrometer, shared by every species and held for the run once
     # a resolved species has measured it. Left per species and per frame it followed
-    # whatever the template could not fit (measured: CO at 5 cm-1 with resolved
-    # rotational structure the instrument cannot have shown).
+    # whatever the template could not fit (measured: a CO width narrow enough to show
+    # rotational structure the instrument cannot have resolved).
     shared_width: bool = True
     width_fixed: float | None = None
 
@@ -179,6 +180,7 @@ class FrameFit:
     gas_templates: "GasTemplates | None" = None        # the packing `gas` follows
     shape_params: np.ndarray | None = None             # (shape.n_extra(p),) per-band eta or asymmetry, else empty
     shape: "Shape | None" = None                       # the line-shape family the packing follows
+    trust_region_solver: str = "exact"                 # "lsmr-after-svd-failure" when the exact step failed (see fit_frames_trf)
 
     def refused_columns_full(self) -> np.ndarray:
         """`refused_columns()` extended over the full packed vector: gas and baseline
@@ -227,7 +229,7 @@ class FrameFit:
 
     def refused_columns(self) -> np.ndarray:
         """Columns of theta an implicit-function solve must NOT include: on a
-        bound, or belonging to an inert band. Fragile 23's rule, applied here:
+        bound, or belonging to an inert band. The rule, applied here:
         a covariance or a sensitivity is read off the same columns the guard
         kept, never pseudo-inverted through the ones it refused."""
         p = self.n_bands
@@ -238,7 +240,8 @@ class FrameFit:
 # ------------------------------------------------------------ SLSQP reference
 
 def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
-                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, maxiter=500) -> FrameFit:
+                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, maxiter=500,
+                    height_cap=None) -> FrameFit:
     """Gunnar Sly's ``fit_spectra``, kept verbatim as the regression reference.
 
     numpy/scipy only. The spectrum is divided by its maximum, heights and areas
@@ -253,9 +256,7 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
     y = np.asarray(y, dtype=float)
     anchors = np.asarray(anchors, dtype=float)
     p = len(anchors)
-    dist = nearest_distances(anchors)
-    if p == 1:
-        dist = np.array([50.0])
+    dist = band_spacing(anchors)
     norm = float(y.max())
     if norm <= 0:
         theta = np.concatenate([anchors, np.zeros(p), dist * 0.25])
@@ -267,8 +268,10 @@ def fit_frame_slsqp(wavenumber, y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
     w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * dist) if fwhm_bounds is None \
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    check_boxes(anchors, c_lo, c_hi, w_lo, w_hi)
     lo = np.concatenate([c_lo, np.zeros(p), w_lo])
-    hi = np.concatenate([c_hi, np.full(p, ys.max()), w_hi])
+    h_hi = np.full(p, ys.max()) if height_cap is None else np.minimum(ys.max(), np.asarray(height_cap, float) / norm)
+    hi = np.concatenate([c_hi, h_hi, w_hi])
     bounds = list(zip(lo, hi))
     constraints = [{"type": "ineq", "fun": (lambda x, i=i: x[i + 1] - x[i])} for i in range(p - 1)]
 
@@ -376,17 +379,21 @@ def whitener(sigma, rho):
     return apply
 
 
-def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None):
+def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None, height_cap=None):
     """Bounds and TRF scales of the packed vector [theta (3p), shape extra, gas, baseline]
     for one frame. x_scale: centres in cm-1, heights in absorbance, widths in cm-1 --
-    three scales two orders apart; TRF's scaling makes the trust region round."""
+    three scales two orders apart; TRF's scaling makes the trust region round.
+
+    Heights run from 0 to the FRAME's maximum, or to ``height_cap`` (p,) where that
+    is lower: a cap a band specification states, read rather than ignored."""
     from .lineshape import DEFAULT_SHAPE
 
     shape = shape or DEFAULT_SHAPE
     p = len(c_lo)
     e_lo, e_hi = shape.extra_bounds(p)
     lo = np.concatenate([c_lo, np.zeros(p), w_lo, e_lo])
-    hi = np.concatenate([c_hi, np.full(p, y_max), w_hi, e_hi])
+    h_hi = np.full(p, y_max) if height_cap is None else np.minimum(y_max, np.asarray(height_cap, float))
+    hi = np.concatenate([c_hi, h_hi, w_hi, e_hi])
     x_scale = np.concatenate([np.maximum(d, 1.0), np.full(p, y_max), np.maximum(d, 1.0), shape.extra_scale(p)])
     if gas is not None and gas.n:
         lo = np.concatenate([lo, gas.lower()])
@@ -398,15 +405,44 @@ def packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas=None, n_b=0, shape=None):
     return lo, hi, x_scale
 
 
+class BoxError(ValueError):
+    """A band's centre or width box cannot bound a fit: empty, inverted or not finite."""
+
+
+def check_boxes(anchors, c_lo, c_hi, w_lo, w_hi) -> None:
+    """Refuse a box no bounded fit can use, naming the band, the parameter and the bounds.
+
+    A bounded least-squares solver needs lower < upper for every free variable.
+    Handed an empty or inverted box it either raises from deep inside the
+    optimiser with no band named, or (clipping a start into the box) returns a
+    point that was never fitted. Checked where the boxes are made, before any
+    frame is touched.
+    """
+    anchors = np.asarray(anchors, dtype=float)
+    for j, anchor in enumerate(anchors):
+        for what, lo, hi in (("centre", c_lo[j], c_hi[j]), ("width (FWHM)", w_lo[j], w_hi[j])):
+            lo, hi = float(lo), float(hi)
+            if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
+                continue
+            kind = ("not finite" if not (np.isfinite(lo) and np.isfinite(hi))
+                    else "empty" if lo == hi else "inverted")
+            raise BoxError(
+                f"band {j + 1} of {len(anchors)} (anchor {anchor:.2f} cm-1): the {what} box "
+                f"[{lo}, {hi}] is {kind}; a bounded fit needs lower < upper")
+
+
 def band_boxes(anchors_np, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None):
-    """The per-band centre and width boxes from the anchors (or the spec's explicit bounds)."""
+    """The per-band centre and width boxes from the anchors (or the spec's explicit bounds).
+
+    Sized from ``band_spacing``, so a lone band takes the declared lone-band
+    spacing; refused by ``check_boxes`` when any box is empty or inverted."""
     p = len(anchors_np)
-    d = np.diff(anchors_np)
-    d = np.minimum(np.concatenate([[d[0]], d]), np.concatenate([d, [d[-1]]])) if p > 1 else np.array([50.0])
+    d = band_spacing(anchors_np)
     c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
         else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
     w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
         else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
+    check_boxes(anchors_np, c_lo, c_hi, w_lo, w_hi)
     return c_lo, c_hi, w_lo, w_hi, d
 
 
@@ -454,8 +490,8 @@ def _objective_parts_uncached(wavenumber, anchors_np, eta, basis=None, gas=None,
                               area_pins=None, shape=None):
     """JIT-compiled residual and Jacobian in THETA space for one frame; whitened when
     sigma is given. ``pins`` = {index into the FULL packed vector: held value}: a held
-    column is REMOVED from the optimisation vector (the kinetics stack's convention,
-    fragile 48), which is what a profile likelihood needs. Returns (residual,
+    column is REMOVED from the optimisation vector (the kinetics stack's convention:
+    never held by narrowing its bounds), which is what a profile likelihood needs. Returns (residual,
     jacobian, free_idx): the callables take the FREE vector."""
     from ._jax import jax, jnp
 
@@ -500,23 +536,26 @@ def _objective_parts_uncached(wavenumber, anchors_np, eta, basis=None, gas=None,
 def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0,
                    fwhm_floor=1.0, centre_bounds=None, fwhm_bounds=None, basis=None, gas=None,
                    sigma=None, rho=0.0, warm_start="none", ftol=1e-10, xtol=1e-10, gtol=1e-10,
-                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None, workers=None) -> list[FrameFit]:
+                   max_nfev=400, pins=None, area_pins=None, start=None, shape=None, workers=None,
+                   height_cap=None) -> list[FrameFit]:
     """Bounded least squares in THETA space: scipy's trust-region-reflective solver
     driven by a JIT-compiled JAX Jacobian. Solver name ``trf-jax``.
 
     Why not the sigmoid-in-z Levenberg-Marquardt this module first tried: a
     parameter on its bound saturates the sigmoid, its column of the Jacobian
     vanishes, and the step in z wanders with no effect on the residual -- the
-    termination test never fires (measured 2026-09-22: 400/400 steps on every
-    frame, 252 of 1999 flagged converged, while the gradient was already 1e-13).
+    termination test never fires (measured: the full step budget spent on every
+    frame and only a small minority flagged converged, while the gradient had
+    already vanished).
     TRF treats the box natively and stops. The optimum is a point in theta
     space, and its derivatives with respect to the assumptions come from the
     implicit function theorem on the FREE set (``sensitivity``), which does
     not care how the point was found.
 
     ``centre_bounds`` / ``fwhm_bounds`` ``(p, 2)`` override the multiplier rule
-    with explicit boxes -- what a band model-spec carries. Heights are always
-    bounded by the FRAME's maximum, which a spec cannot know.
+    with explicit boxes -- what a band model-spec carries. Heights are bounded by
+    the FRAME's maximum, which a spec cannot know, and by ``height_cap`` (p,) where a
+    spec states a lower cap.
 
     ``gas``: a ``GasTemplates`` adds whole rovibrational envelopes (one amplitude,
     temperature and width each) after the bands. ``sigma`` ``(n,)`` with ``rho``
@@ -541,8 +580,8 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     # Frames are independent unless warm_start chains them, so the loop splits across
     # processes with IDENTICAL results: same solver, same start, same box per frame,
     # only the order of work changes. The vmapped Levenberg-Marquardt below was the
-    # other route and measured no faster (its path differs from TRF's on ~20 % of
-    # frames, landing on other local optima); this one keeps the optimum and the id.
+    # other route and measured no faster (its path differs from TRF's on a sizeable
+    # minority of frames, landing on other local optima); this one keeps the optimum and the id.
     # workers: None -> TCAT_WORKERS or half the cores; 0/1 -> in-process.
     n_frames = int(np.atleast_2d(np.asarray(Y)).shape[0])
     if workers is None:
@@ -553,7 +592,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
             eta=eta, centre_drift=centre_drift, fwhm_ceiling=fwhm_ceiling, fwhm_floor=fwhm_floor,
             centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, basis=basis, gas=gas, sigma=sigma, rho=rho,
             warm_start=warm_start, ftol=ftol, xtol=xtol, gtol=gtol, max_nfev=max_nfev, pins=pins,
-            area_pins=area_pins, shape=shape))
+            area_pins=area_pins, shape=shape, height_cap=height_cap))
     from scipy.optimize import least_squares
 
 
@@ -562,11 +601,12 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     anchors_np = np.asarray(anchors, dtype=float)
     p = len(anchors_np)
     n_b = 0 if basis is None else int(np.asarray(basis).shape[1])
-    d = nearest_distances(anchors_np)
-    if p == 1:
-        d = np.array([50.0])      # a lone band has no neighbour; a 50 cm-1 spacing is the box it gets
     if centre_drift >= 0.5:
         raise ValueError("centre_drift must be < 0.5 so adjacent centre boxes cannot overlap")
+    # One rule for every path (a lone band takes the declared lone-band spacing), and
+    # an empty or inverted box is refused here, by band, before any frame is fitted.
+    c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchors_np, centre_drift, fwhm_ceiling, fwhm_floor,
+                                           centre_bounds, fwhm_bounds)
 
     from ._jax import jax, jnp
     from .lineshape import DEFAULT_SHAPE
@@ -584,10 +624,6 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     # leave a hand-written derivative behind (the split form's cosh did, once).
     area_fn = jax.jit(lambda uu: shape.areas(uu[: 3 * p], uu[3 * p:3 * p + ne], eta))
     area_jac = jax.jit(jax.jacfwd(area_fn))
-    c_lo, c_hi = (anchors_np - centre_drift * d, anchors_np + centre_drift * d) if centre_bounds is None \
-        else (np.asarray(centre_bounds, float)[:, 0], np.asarray(centre_bounds, float)[:, 1])
-    w_lo, w_hi = (np.full(p, fwhm_floor), fwhm_ceiling * d) if fwhm_bounds is None \
-        else (np.asarray(fwhm_bounds, float)[:, 0], np.asarray(fwhm_bounds, float)[:, 1])
     if np.any(c_hi[:-1] >= c_lo[1:]):
         raise ValueError("adjacent centre boxes overlap; the ordering the solver relies on is not guaranteed")
     gas_integral = None
@@ -604,7 +640,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
     for i in range(Y.shape[0]):
         y = Y[i]
         y_max = float(max(y.max(), 1e-12))
-        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b, shape)
+        lo, hi, x_scale = packed_box(c_lo, c_hi, w_lo, w_hi, d, y_max, gas, n_b, shape, height_cap)
         if start is not None and not out:
             theta0 = np.array(start, dtype=float).copy()      # a caller's full packed start (profiles, refits)
         elif warm_start == "previous" and out:
@@ -621,10 +657,23 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         for i_pin, v_pin in pins.items():                     # a held value sits where it is held
             if v_pin is not None:
                 theta0[i_pin] = v_pin
-        res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx],
-                            jac=lambda uf: np.asarray(jacobian(uf, y)), bounds=(lo[free_idx], hi[free_idx]),
-                            method="trf", x_scale=x_scale[free_idx], ftol=ftol, xtol=xtol, gtol=gtol,
-                            max_nfev=max_nfev)
+        solve = dict(jac=lambda uf: np.asarray(jacobian(uf, y)), bounds=(lo[free_idx], hi[free_idx]),
+                     method="trf", x_scale=x_scale[free_idx], ftol=ftol, xtol=xtol, gtol=gtol,
+                     max_nfev=max_nfev)
+        trust_region_solver = "exact"
+        try:
+            res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx], **solve)
+        except np.linalg.LinAlgError:
+            # SciPy's exact trust-region step takes an SVD of the Jacobian rescaled by the
+            # distance to each bound, and near a bound that rescaling can stop LAPACK
+            # converging on a FINITE matrix (measured: an 18-band discovery refit with a
+            # CO2 template, whose raw Jacobian decomposes with either driver). One frame
+            # must not abort a run, and must not pass silently either: the frame is
+            # re-solved with the SVD-free `lsmr` step, its convergence flag is that
+            # solve's own, and the frame records which step it took.
+            res = least_squares(lambda uf: np.asarray(residual(uf, y)), theta0[free_idx],
+                                tr_solver="lsmr", **solve)
+            trust_region_solver = "lsmr-after-svd-failure"
         u = theta0.copy()
         u[free_idx] = res.x
         for j, a in area_pins.items():                        # the held area's implied height
@@ -635,6 +684,7 @@ def fit_frames_trf(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_c
         out.append(_frame_result(u, np.asarray(res.fun), J_full, lo, hi, held, int(res.nfev), bool(res.success),
                                  p=p, ne=ne, n_g=n_g, n_b=n_b, gas=gas, shape=shape, area_fn=area_fn,
                                  area_jac=area_jac, weighted=sigma is not None, y_max=y_max, gas_integral=gas_integral))
+        out[-1].trust_region_solver = trust_region_solver
     return out
 
 
@@ -699,7 +749,7 @@ def _frame_result(u, fun, J_full, lo, hi, held, nfev, success, *, p, ne, n_g, n_
         # Free = not on a bound AND not a column of an inert band: a switched-off
         # band's centre and width move nothing, so their columns are zero to
         # rounding and inv(J^T J) through them is not large, it is garbage
-        # (fragile 23; found by a synthetic test whose linearised sigma came out
+        # (found by a synthetic test whose linearised sigma came out
         # 4x the profile's because of exactly this).
         inert_h = h <= 1e-6 * y_max
         free = ~(at_lo | at_hi)
@@ -729,12 +779,13 @@ def _frame_result(u, fun, J_full, lo, hi, held, nfev, success, *, p, ne, n_g, n_
 
 def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0,
                        centre_bounds=None, fwhm_bounds=None, basis=None, gas=None, sigma=None, rho=0.0,
-                       shape=None, max_iter=300, ftol=1e-10, xtol=1e-10, gtol=1e-8, chunk=256) -> list[FrameFit]:
+                       shape=None, max_iter=300, ftol=1e-10, xtol=1e-10, gtol=1e-8, chunk=256,
+                       height_cap=None) -> list[FrameFit]:
     """Every frame at once: a projected Levenberg-Marquardt in the fitter's scaled
     variables, vmapped over frames. Solver name ``lm-jax-batched``.
 
-    The per-frame TRF loop spends its time in Python and scipy around a 778 x 20
-    problem (measured: ~30 ms a frame, 60 s of a 100 s band fit for 1999 frames);
+    The per-frame TRF loop spends its time in Python and scipy around a small
+    dense problem (measured: more than half of a band fit's wall time);
     the frames are independent and identical in shape, so one compiled kernel over
     a chunk of them is the natural form. The step is Levenberg-Marquardt on the
     free variables with the box handled by projection: a variable on a bound whose
@@ -745,11 +796,11 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
     same scaling, same result assembly as ``fit_frames_trf``; the two are different
     computations by construction.
 
-    MEASURED 2026-09-23 on the 2054 export (1999 frames, 5 bands + 2 templates):
-    not faster than the TRF loop once its termination rule was made sound (50 s vs
-    48 s fixed eta; 95 s vs 109 s split), and it lands on a different local optimum
-    on about 20 % of frames (chi-square ratios 0.83-1.25 against TRF) -- the
-    per-frame problem is multimodal and the two paths diverge. Kept, tested on a
+    MEASURED on a full transient run (bands plus gas templates): not faster than
+    the TRF loop once its termination rule was made sound, and it lands on a
+    different local optimum on a sizeable minority of frames (chi-square both
+    above and below TRF's) -- the per-frame problem is multimodal and the two
+    paths diverge. Kept, tested on a
     synthetic spectrum, and NOT exposed as a tool solver; the speed-up that keeps
     the optimum is the process pool in ``fit_frames_trf``.
     """
@@ -780,7 +831,7 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
 
     F = Y.shape[0]
     y_max = np.maximum(Y.max(axis=1), 1e-12)
-    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(y_max[i]), gas, n_b, shape) for i in range(F)]
+    boxes = [packed_box(c_lo, c_hi, w_lo, w_hi, d, float(y_max[i]), gas, n_b, shape, height_cap) for i in range(F)]
     LO = np.stack([b[0] for b in boxes]); HI = np.stack([b[1] for b in boxes]); XS = np.stack([b[2] for b in boxes])
     U0 = np.stack([np.concatenate([initial_theta(wavenumber, Y[i], anchors_np), shape.extra_start(p, eta),
                                    gas.start(float(y_max[i])) if n_g else np.zeros(0), np.zeros(n_b)]) for i in range(F)])
@@ -817,8 +868,8 @@ def fit_frames_batched(wavenumber, Y, anchors, *, eta=0.5, centre_drift=0.25, fw
             gproj = jnp.where(frozen, 0.0, g)
             # A small gain means convergence only when the step was a near-Gauss-Newton
             # one (small damping) -- a heavily damped step gains little because it is
-            # short, not because the optimum is near. Measured on the export before this
-            # rule: 22 % of frames stopped with chi-square up to 25 % above TRF's.
+            # short, not because the optimum is near. Measured before this rule: a
+            # sizeable minority of frames stopped with chi-square well above TRF's.
             step_scaled = jnp.linalg.norm(jnp.where(frozen, 0.0, dz))
             small_gain = accept & (mu <= 1e-2) & ((c - c_try) <= ftol * jnp.maximum(c, 1e-300))
             small_step = accept & (mu <= 1e-2) & (step_scaled <= xtol * (jnp.linalg.norm(u / xs) + xtol))

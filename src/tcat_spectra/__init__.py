@@ -13,4 +13,4 @@ when a signature changes; the digest that identifies the code is computed from
 the source at run time and never edited by hand.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

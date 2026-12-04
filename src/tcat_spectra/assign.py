@@ -16,7 +16,7 @@
    weight. Groups are the connected components at probability > 0.5.
 
 Neither is the final word: the review's prototype measured that a STEP experiment
-cannot separate surface species by dynamics (correlation gap <= 0.025) and that
+cannot separate surface species by dynamics (their courses are too alike) and that
 PRBS-IR is the experiment under which it is identifiable. The numbers here are the
 honest present state, and the table of classes is data a spec may override.
 """
@@ -99,8 +99,8 @@ def dynamic_groups(areas, sigmas, labels, threshold: float = 0.5) -> dict:
             P[i, j] = P[j, i] = 0.0 if not np.isfinite(r["probability_shared"]) else r["probability_shared"]
     # COMPLETE linkage: every pair inside a group must share. Single linkage was
     # tried first and chained two distinguishable courses through a third, noisy
-    # band whose wide sigma made it consistent with both (measured on the 2054
-    # export: 1849 "shared" with 2020 and with 2089 at P = 1.0 while 2020|2089 read 0).
+    # band whose wide sigma made it consistent with both (measured: one band read
+    # as "shared" with each of two others at P = 1.0 while those two read 0 together).
     unassigned = list(range(k))
     groups: list[list[str]] = []
     while unassigned:

@@ -34,7 +34,7 @@ parameter on the tools that apply one, because they give different areas:
 
 Which one is right is not a library decision. The tools hash the choice and its
 hyperparameters so two analyses under different baselines can never collide on
-one artifact id (fragile 2).
+one artifact id: anything that affects an output must be hashed.
 """
 
 from __future__ import annotations
@@ -135,9 +135,9 @@ def asls(y, lam: float = 1e5, p: float = 0.01, n_iter: int = 10):
         # differentiates the linear map (matvec, which closes over w and lam)
         # and re-uses the factor for the solves, instead of differentiating
         # through the Cholesky factorisation itself -- an O(n^3) cost per
-        # cotangent row that made the per-frame sensitivity loop 0.33 s/frame
-        # (measured 2026-09-22; the batched form with this change is below
-        # 0.03 s/frame and agrees with the old one to 1e-10).
+        # cotangent row that dominated the per-frame sensitivity loop (measured:
+        # the batched form with this change is an order of magnitude faster
+        # and agrees with the old one to 1e-10).
         def matvec(v):
             return w * v + penalty @ v
 
