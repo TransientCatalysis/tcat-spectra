@@ -1,8 +1,8 @@
 """One noise covariance per run, and the whitening transform every consumer shares.
 
-Moved here from ``tcat_xafs.whiten`` (2026-12-16, PI: the shared spectral stack lives in tcat-spectra) so that
+Moved here from ``tcat_xas.whiten`` (2026-12-16, PI: the shared spectral stack lives in tcat-spectra) so that
 the modality-agnostic tools -- decomposition and demodulation -- can whiten any spectral stack without
-importing an XAS library; ``tcat_xafs.whiten`` re-exports these names.
+importing an XAS library; ``tcat_xas.whiten`` re-exports these names.
 
 Why one SHARED matrix and not one per spectrum: whitening is a linear change of coordinates on the axis.
 Applied identically to every row, ``Z = X W^T`` keeps the data's rank -- a two-component run stays two
