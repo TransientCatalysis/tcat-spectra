@@ -1,12 +1,8 @@
 import numpy as np
 import pytest
 
-from tcat_spectra._jax import jnp
 from tcat_spectra.bandfit import SOLVERS, bounds_from_anchors, fit_frame_slsqp, fit_frames_trf, resolution_scores
-from tcat_spectra.decompose import find_anchors, nearest_distances, saliency
-from tcat_spectra.lineshape import profiles
-
-from conftest import skip_without_data
+from tcat_spectra.decompose import nearest_distances
 
 
 def test_the_ordering_constraints_are_redundant_under_the_walkthroughs_bounds():
@@ -81,55 +77,72 @@ def test_resolution_is_one_for_isolated_bands_and_low_for_a_buried_one():
     assert R[0] > 0.9 and R[1] < 0.05
 
 
-@skip_without_data
-@pytest.mark.needs_data
-def test_the_walkthrough_ran_on_every_frame_so_the_reproduction_below_is_not_vacuous(walkthrough):
-    assert walkthrough["areas"].shape == (1999, 7)
-    assert walkthrough["summary"]["stride"] == 1
+def test_a_lone_bands_boxes_are_sized_from_the_declared_spacing_not_from_zero():
+    """One anchor has no neighbour, so its nearest distance is zero and boxes sized
+    from it were [a, a] for the centre and [floor, 0] for the width. Every path now
+    sizes a lone band's boxes from the declared lone-band spacing."""
+    from tcat_spectra.bandfit import band_boxes
+    from tcat_spectra.decompose import LONE_BAND_SPACING_CM1 as D
+
+    anchor = np.array([2072.0])
+    lo, hi = bounds_from_anchors(anchor, 0.7, centre_drift=0.25, fwhm_ceiling=2.0, fwhm_floor=1.0)
+    assert np.allclose(lo, [2072.0 - D / 4, 0.0, 1.0]) and np.allclose(hi, [2072.0 + D / 4, 0.7, 2 * D])
+    assert np.all(np.asarray(lo) < np.asarray(hi))
+    c_lo, c_hi, w_lo, w_hi, d = band_boxes(anchor)
+    assert (c_lo[0], c_hi[0], w_lo[0], w_hi[0], d[0]) == (2072.0 - D / 4, 2072.0 + D / 4, 1.0, 2 * D, D)
 
 
-@skip_without_data
-@pytest.mark.needs_data
-def test_the_slsqp_reference_reproduces_the_walkthroughs_fit_to_the_solvers_own_tolerance(export, corrected, walkthrough):
-    """Same algorithm, same scipy (1.17.1), different numpy (1.26 in the notebook's
-    environment, 2.x here): SLSQP stops at slightly different points on the flat
-    valleys Section 4 of the walkthrough describes. Measured 2026-09-22 over
-    every tenth frame: residual sum of squares within 0.8 %, areas within 3 % of
-    the largest band. Anything tighter would be asserting the solver's
-    rounding, not the method."""
-    anchors = find_anchors(export.wavenumber, saliency(corrected).values)
-    wn = jnp.asarray(export.wavenumber)
-    worst_rss, worst_area = 0.0, 0.0
-    for i in range(0, 1999, 10):
-        fit = fit_frame_slsqp(export.wavenumber, corrected[i], anchors)
-        h = walkthrough["areas"][i] / (1.3176 * walkthrough["fwhm"][i])
-        theta_nb = np.concatenate([walkthrough["centres"][i], h, walkthrough["fwhm"][i]])
-        rss_nb = float(((np.asarray(profiles(wn, jnp.asarray(theta_nb))).sum(1) - corrected[i]) ** 2).sum())
-        rss = float((fit.residual ** 2).sum())
-        worst_rss = max(worst_rss, abs(rss / rss_nb - 1.0))
-        worst_area = max(worst_area, np.abs(fit.areas - walkthrough["areas"][i]).max() / np.abs(walkthrough["areas"][i]).max())
-    assert worst_rss < 1e-2, worst_rss
-    assert worst_area < 0.03, worst_area
+@pytest.mark.parametrize("which, bounds, kind", [
+    ("fwhm_bounds", [[30.0, 60.0], [1.0, 0.0], [5.0, 40.0], [5.0, 40.0]], "inverted"),
+    ("centre_bounds", [[1840.0, 1860.0], [2090.0, 2090.0], [2105.0, 2115.0], [2330.0, 2350.0]], "empty"),
+    ("fwhm_bounds", [[30.0, 60.0], [1.0, float("nan")], [5.0, 40.0], [5.0, 40.0]], "not finite"),
+])
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_an_empty_or_inverted_box_is_refused_by_band_before_any_frame_is_fitted(
+        synthetic, monkeypatch, solver, which, bounds, kind):
+    """The solver used to be handed the box and raise from inside the optimiser, with
+    no band named. The refusal now names the band, the parameter and the bounds, and
+    it GATES: the optimiser is never called."""
+    import scipy.optimize
+    from tcat_spectra.bandfit import BoxError
+
+    def never(*a, **k):
+        raise AssertionError("the optimiser was reached with a box no fit can use")
+
+    # Both fitters import their optimiser from scipy.optimize when called.
+    monkeypatch.setattr(scipy.optimize, "least_squares", never)
+    monkeypatch.setattr(scipy.optimize, "minimize", never)
+    wn, y = synthetic["wn"], synthetic["bands"]
+    with pytest.raises(BoxError) as caught:
+        if solver == "slsqp-reference":
+            fit_frame_slsqp(wn, y, synthetic["anchors"], **{which: np.array(bounds)})
+        else:
+            fit_frames_trf(wn, y[None], synthetic["anchors"], **{which: np.array(bounds)})
+    message = str(caught.value)
+    assert "band 2 of 4" in message and "2090.00 cm-1" in message and kind in message
+    assert ("width" if which == "fwhm_bounds" else "centre") in message
+    assert str(float(bounds[1][0])) in message
 
 
-@skip_without_data
-@pytest.mark.needs_data
-@pytest.mark.slow
-def test_trf_reaches_at_least_the_walkthroughs_residual_on_almost_every_frame(export, corrected, walkthrough):
-    """The default solver against the frozen notebook optimum, all 1999 frames
-    (~30 s). Measured 2026-09-22: TRF's residual is <= the notebook's on 1944
-    frames and within 3 % on the rest -- local optima on the degenerate
-    decomposition, not a solver defect -- with a median improvement of 1.1 %."""
-    anchors = find_anchors(export.wavenumber, saliency(corrected).values)
-    fits = fit_frames_trf(export.wavenumber, corrected, anchors)
-    wn = jnp.asarray(export.wavenumber)
-    h = walkthrough["areas"] / (1.3176 * walkthrough["fwhm"])
-    ratio = np.empty(1999)
-    for i, fit in enumerate(fits):
-        theta_nb = np.concatenate([walkthrough["centres"][i], h[i], walkthrough["fwhm"][i]])
-        rss_nb = float(((np.asarray(profiles(wn, jnp.asarray(theta_nb))).sum(1) - corrected[i]) ** 2).sum())
-        ratio[i] = float((fit.residual ** 2).sum()) / rss_nb
-    assert sum(f.converged for f in fits) >= 1990
-    assert (ratio <= 1.0 + 1e-9).sum() >= 1900
-    assert ratio.max() < 1.05
-    assert np.median(ratio) < 1.0
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_a_stated_height_cap_is_enforced_and_a_loose_one_changes_nothing(synthetic, solver):
+    """A band specification may state an upper bound on a height. It used to be read
+    by nobody: every height ran to the frame's maximum. A cap below the fitted height
+    now binds; a cap above every height leaves the fit exactly as it was."""
+    wn, y, anchors = synthetic["wn"], synthetic["bands"], synthetic["anchors"]
+
+    def fit(cap=None):
+        if solver == "slsqp-reference":
+            return fit_frame_slsqp(wn, y, anchors, height_cap=cap)
+        return fit_frames_trf(wn, y[None], anchors, height_cap=cap, workers=0)[0]
+
+    free = fit()
+    p = len(anchors)
+    heights = free.theta[p:2 * p]
+    loose = fit(np.full(p, 10.0))
+    assert np.array_equal(loose.theta, free.theta)
+    cap = heights.copy()
+    cap[1] = 0.5 * heights[1]
+    tight = fit(cap)
+    assert tight.theta[p + 1] <= cap[1] * (1 + 1e-9)
+    assert tight.at_bound[p + 1]

@@ -1,8 +1,8 @@
 """The 2-D spectral container: one Zarr ZipStore file per artifact.
 
 Every other dataset in the framework is a tidy CSV whose ``channels`` are keyed
-by column. A transient IR run is a ``(frames x wavenumber)`` matrix and 778
-columns cannot each be a declared channel. The data standard anticipated this:
+by column. A transient IR run is a ``(frames x wavenumber)`` matrix and hundreds
+of columns cannot each be a declared channel. The data standard anticipated this:
 ``manifest-entry.format`` includes ``zarr`` with a ``shape`` field and a dataset's
 channels may be keyed "by array (zarr) name" -- but nothing had ever written one.
 This module is that writer and reader.
@@ -15,11 +15,11 @@ Layout of the group (array names ARE the channel keys):
                                        frame period is known)
     reference_intensity[wavenumber]    optional: the I0 column of the export
 
-A ZIP is ONE file, so a manifest entry carries one sha256 and the bytes host on
-Dataerai like any other file. The write is DETERMINISTIC -- fixed ZIP timestamps,
+A ZIP is ONE file, so a manifest entry carries one sha256 and the bytes host
+anywhere a file can. The write is DETERMINISTIC -- fixed ZIP timestamps,
 sorted member order, a deterministic codec -- so re-running a converter on the
 same input yields the same bytes and the same checksum, and CI can regenerate a
-canonical file and diff it (the make_examples.py rule, fragile 7).
+canonical file and diff it (generated files are regenerated, never edited by hand).
 """
 
 from __future__ import annotations

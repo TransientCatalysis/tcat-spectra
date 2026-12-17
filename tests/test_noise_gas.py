@@ -5,8 +5,6 @@ from tcat_spectra.bandfit import GasTemplates, fit_frames_trf, whitener
 from tcat_spectra.gas import branch_maxima, envelope, line_list
 from tcat_spectra.noise import effective_n, estimate, quiet_frames
 
-from conftest import skip_without_data
-
 
 def test_replicate_frames_give_the_noise_and_drift_does_not_inflate_it():
     rng = np.random.default_rng(0)
@@ -70,16 +68,6 @@ def test_a_synthetic_frame_with_a_gas_envelope_is_recovered_by_a_template_not_tw
     amp, T, w = fit.gas
     assert abs(amp - 0.02) < 1e-3 and abs(T - 450.0) < 30 and abs(w - 6.0) < 0.5
     assert fit.gas_areas is not None and fit.gas_areas[0] > 0
-
-
-@skip_without_data
-@pytest.mark.needs_data
-def test_the_export_noise_is_half_a_milliabsorbance_and_correlated_along_the_axis(export):
-    A = -np.log10(export.intensity / export.reference)
-    nm = estimate(A, quantisation_step=export.quantisation_step, intensity_scale=float(np.median(export.intensity)))
-    assert 250 <= nm.quiet_frames[1] <= 275
-    assert 4e-4 < nm.mean_sigma < 7e-4
-    assert 15 < nm.correlation_length < 40
 
 
 def test_a_dataset_level_temperature_is_recovered_from_synthetic_frames_and_held_in_the_band_fit():

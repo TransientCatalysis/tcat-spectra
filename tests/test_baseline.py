@@ -3,8 +3,6 @@ import pytest
 
 from tcat_spectra.baseline import asls, bspline_basis, correct_frames, rubberband, rubberband_given_support, rubberband_support
 
-from conftest import skip_without_data
-
 
 def test_the_rubberband_lies_at_or_below_the_data_and_touches_it(synthetic):
     y = synthetic["bands"] + synthetic["baseline"]
@@ -69,13 +67,3 @@ def test_the_bspline_basis_partitions_unity():
 def test_correct_frames_refuses_an_unknown_method():
     with pytest.raises(ValueError):
         correct_frames(np.zeros((2, 5)), "polynomial")
-
-
-@skip_without_data
-@pytest.mark.needs_data
-def test_every_frame_of_the_export_baselines_to_the_walkthroughs_corrected_absorbance(corrected):
-    """Sanity on the real export: 1999 frames, non-negative by construction, and
-    the corrected maximum is where the walkthrough's Figure 3 puts it."""
-    assert corrected.shape == (1999, 778)
-    assert corrected.min() >= 0.0
-    assert 0.15 < corrected.max() < 0.17

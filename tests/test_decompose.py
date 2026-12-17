@@ -3,8 +3,6 @@ import pytest
 
 from tcat_spectra.decompose import centred_svd, find_anchors, lag_autocorrelation, nearest_distances, saliency
 
-from conftest import skip_without_data
-
 
 def test_a_rank_two_matrix_has_two_components_and_the_rest_is_float_dust():
     rng = np.random.default_rng(1)
@@ -48,17 +46,59 @@ def test_nearest_distances_take_the_smaller_gap_inside_and_the_only_gap_at_the_e
     assert np.array_equal(nearest_distances([3.0]), [0.0])
 
 
-@skip_without_data
-@pytest.mark.needs_data
-def test_the_walkthroughs_five_components_seven_anchors_and_correlations_reproduce(corrected, export, walkthrough):
-    """The discovery stage reproduces Gunnar Sly's notebook end to end, with a
-    centred SVD in place of scikit-learn's PCA: same variance ratios, same
-    lag-10 correlations, same seven anchors to the printed precision."""
-    s = saliency(corrected, explained_variance=0.999, lag=10, r_threshold=0.1)
-    summary = walkthrough["summary"]
-    assert s.decomposition.loadings.shape[1] == summary["n_components"] == 5
-    assert np.allclose(s.decomposition.evr, summary["evr"], rtol=1e-9)
-    assert np.allclose(s.r, summary["r_lag10"], atol=1e-9)
-    anchors = find_anchors(export.wavenumber, s.values, min_separation=20.0, prominence_fraction=0.1)
-    assert np.allclose(anchors, summary["peak_wn"], atol=1e-6)
-    assert len(anchors) == 7
+def test_a_lone_band_takes_the_declared_spacing_and_neighbours_keep_their_own():
+    """Boxes are sized from the spacing to the nearest neighbour, and a lone band has
+    none: its nearest distance is zero. It takes one declared spacing instead, the same
+    number wherever a box is built."""
+    from tcat_spectra.decompose import LONE_BAND_SPACING_CM1, band_spacing
+
+    assert np.array_equal(band_spacing([2072.0]), [LONE_BAND_SPACING_CM1])
+    assert LONE_BAND_SPACING_CM1 == 50.0
+    several = [0.0, 10.0, 15.0, 40.0]
+    assert np.array_equal(band_spacing(several), nearest_distances(several))
+    assert band_spacing([]).shape == (0,)
+
+
+def _one_band_saliency(seed=5):
+    """One band on an otherwise empty window, as a saliency sees it: a peak, and ripples
+    of noise everywhere else. The median is then the noise level."""
+    rng = np.random.default_rng(seed)
+    wn = np.linspace(2190.0, 1950.0, 121)
+    return wn, np.exp(-((wn - 2072.0) / 12.0) ** 2) + 2e-3 * np.abs(rng.standard_normal(wn.size))
+
+
+def test_a_floor_relative_to_the_median_returns_noise_anchors_beside_one_band():
+    """The default rule, kept as it is: on a sparse spectrum the median saliency is the
+    noise, a tenth of it is below every ripple, and the ripples come back as anchors.
+    Pinned so that the default cannot change without this test saying so."""
+    wn, S = _one_band_saliency()
+    default = find_anchors(wn, S)
+    assert np.array_equal(default, find_anchors(wn, S, prominence_reference="median"))
+    assert any(abs(a - 2072.0) < 3 for a in default)
+    assert len(default) > 1, "the median floor no longer passes noise here; the default changed"
+
+
+def test_a_floor_relative_to_the_maximum_returns_the_band_and_no_noise_anchor():
+    wn, S = _one_band_saliency()
+    anchors = find_anchors(wn, S, prominence_reference="max")
+    assert len(anchors) == 1 and abs(anchors[0] - 2072.0) < 3
+
+
+def test_a_floor_relative_to_the_maximum_keeps_bands_of_comparable_strength():
+    """It is a floor on prominence RELATIVE to the strongest feature: bands within the
+    fraction of it are kept, one far below it is not (the per-regime discovery and
+    the BIC count exist for that one)."""
+    rng = np.random.default_rng(6)
+    wn = np.linspace(2500.0, 1500.0, 778)
+    S = (np.exp(-((wn - 2080.0) / 10) ** 2) + 0.4 * np.exp(-((wn - 1930.0) / 18) ** 2)
+         + 0.03 * np.exp(-((wn - 2300.0) / 10) ** 2) + 1e-3 * np.abs(rng.standard_normal(wn.size)))
+    anchors = find_anchors(wn, S, prominence_reference="max")
+    assert [round(float(a), -1) for a in anchors] == [1930.0, 2080.0]
+    weak_too = find_anchors(wn, S, prominence_reference="max", prominence_fraction=0.02)
+    assert [round(float(a), -1) for a in weak_too] == [1930.0, 2080.0, 2300.0]
+
+
+def test_an_unknown_prominence_reference_is_refused_by_name():
+    wn, S = _one_band_saliency()
+    with pytest.raises(ValueError, match="prominence_reference"):
+        find_anchors(wn, S, prominence_reference="mean")

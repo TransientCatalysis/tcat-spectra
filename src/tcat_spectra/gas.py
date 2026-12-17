@@ -4,8 +4,8 @@ In a DRIFTS cell the gas above the bed shows its rovibrational envelope: the CO
 fundamental centred at 2143 cm-1 with P and R branch maxima near 2115 and 2175,
 and the CO2 nu3 band centred at 2349 with maxima near 2335 and 2360. A peak
 picker reports each envelope as two bands, and a per-band fit then reports two
-areas that rise and fall together (measured on the 2054 export: correlation 0.95
-to 0.97 within each pair). One species, one amplitude, one width is the model.
+areas that rise and fall together (measured: the two areas of each pair are
+almost perfectly correlated). One species, one amplitude, one width is the model.
 
 The envelope is synthesised from the line positions of a linear rotor with
 different rotational constants in the two vibrational states,

@@ -1,43 +1,64 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-spectra"
-version = "0.1.0"
+dynamic = ["version"]
 description = "The spectroscopy library behind the tcat IR tools: Beer-Lambert, baselines, low-rank saliency, line shapes, differentiable band fitting and its sensitivities. Mints nothing."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
-# The tool standard for the SDK's identity machinery; tcat-* siblings are on
-# GitHub, not PyPI -- install them from git first (CI shows the order), or
-# editable from a checkout. numpy is required rather than optional because
-# every public function here takes and returns arrays.
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+# numpy is required because every public function here takes and returns arrays.
+# The tool standard is NOT a dependency: nothing here imports it (a tool that declares
+# this library computes its digest through the tool's own SDK); `tcat-spoke
+# fingerprint`, which CI runs, comes with the dev extra.
 dependencies = [
-    "tcat-tool-standard>=0.5",
     "numpy",
 ]
 
 [project.optional-dependencies]
 # The differentiable band fitter and its implicit-function-theorem sensitivities.
-# scipy carries the SLSQP reference solver and find_peaks; zarr is the 2-D
-# spectral container (one ZipStore file per artifact). All MIT/BSD-3/Apache-2.0
-# -- recorded in the project's IP-DILIGENCE.md before the import landed.
-fit = ["numpy", "scipy", "jax>=0.4", "optimistix>=0.0.7", "zarr>=2.18"]
-dev = ["pytest>=7"]
+# scipy carries the SLSQP reference solver and find_peaks; zarr (format 3, which
+# the container writes) is the 2-D spectral container, one ZipStore file per
+# artifact. All MIT/BSD-3/Apache-2.0 -- recorded in the project's IP-DILIGENCE.md
+# before the import landed. The IR tools require all of it unconditionally; the
+# extra exists so the `dpt` reader and the pure-numpy modules install alone.
+fit = ["numpy", "scipy", "jax>=0.4", "zarr>=3"]
+dev = ["pytest>=7", "tcat-tool-standard>=0.5"]
 
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-spectra"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
 
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_spectra.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
+[tool.setuptools.package-data]
+tcat_spectra = ["_tcat_build.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
 markers = [
     "slow: a full-campaign fit against real data; minutes, not seconds",
-    "needs_data: requires the private tcat-data-psu-ir spoke checked out beside this repository",
 ]

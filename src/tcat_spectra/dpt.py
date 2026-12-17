@@ -1,7 +1,7 @@
 """Read a Bruker OPUS data point table (.dpt) as exported for a transient run.
 
-The layout, as measured on PSU's ``2054_Dosing_20CO_8O2.0.dpt`` (2026-09-21)
-and as Gunnar Sly's walkthrough documents it:
+The layout, as read from a measured transient export and as Gunnar Sly's
+walkthrough documents it:
 
 * plain comma-separated text, NO header row;
 * column 0: the wavenumber axis in cm-1, DESCENDING (spectroscopic convention);
@@ -47,7 +47,7 @@ class DptExport:
 
     @property
     def quantisation_step(self) -> float:
-        """The resolution of the printed intensities. 1e-5 on the PSU export.
+        """The resolution of the printed intensities (the last printed decimal).
 
         Recorded because it is a floor on the noise nobody would otherwise
         write down: a value printed to five decimals cannot carry a sixth.
