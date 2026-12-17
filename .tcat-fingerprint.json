@@ -4,8 +4,8 @@
   "packages": {
     "tcat_spectra": {
       "version": "0.2.0",
-      "digest": "42b3866bb7523804ccaf3a53d184f761d765483c9630380ca44600511b9637b1",
-      "files": 15
+      "digest": "d8da6cd63b2c1ea0235db440f42dc74289c77f94821f60989cd3fe64b47fa880",
+      "files": 17
     }
   }
 }
